@@ -173,6 +173,7 @@ use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::surface::push_elements_from_surface_tree;
 use crate::render_helpers::texture::TextureBuffer;
+use crate::render_helpers::view::ViewElement;
 use crate::render_helpers::xray::{Xray, XrayPos};
 use crate::render_helpers::{
     encompassing_geo, render_to_encompassing_texture, render_to_shm, render_to_texture,
@@ -189,6 +190,7 @@ use crate::ui::screenshot_ui::{OutputScreenshot, ScreenshotUi, ScreenshotUiRende
 use crate::utils::scale::{closest_representable_scale, guess_monitor_scale};
 use crate::utils::spawning::{CHILD_DISPLAY, CHILD_ENV};
 use crate::utils::vblank_throttle::VBlankThrottle;
+use crate::utils::view::OutputViewport;
 use crate::utils::watcher::Watcher;
 use crate::utils::xwayland::satellite::Satellite;
 use crate::utils::{
@@ -1315,7 +1317,12 @@ impl State {
 
     pub fn move_cursor_to_output(&mut self, output: &Output) {
         let geo = self.niri.global_space.output_geometry(output).unwrap();
-        self.move_cursor(center(geo).to_f64());
+        // The output geometry is screen space; the stored cursor and movement locations are
+        // content.
+        let content_center = self
+            .niri
+            .screen_to_content_global(output, center(geo).to_f64());
+        self.move_cursor(content_center);
     }
 
     pub fn refresh_popup_grab(&mut self) {
@@ -3524,6 +3531,9 @@ impl Niri {
         let geom = self.global_space.output_geometry(output).unwrap();
         let size = geom.size.to_f64();
 
+        // NOTE: We test for the hot-corners only in output-local content space. So we don't apply
+        // any transform to `pos`.
+
         let contains = move |corner: Point<f64, Logical>| {
             Rectangle::new(corner, Size::new(1., 1.)).contains(pos)
         };
@@ -4214,10 +4224,14 @@ impl Niri {
         &self,
         renderer: &mut R,
         output: &Output,
+        view: OutputViewport,
         push: &mut dyn FnMut(PointerRenderElements<R>),
     ) {
         let _span = tracy_client::span!("Niri::render_pointer");
-        let output_scale = output.current_scale();
+
+        let cursor_scale = output.current_scale().integer_scale();
+        let output_scale = Scale::from(output.current_scale().fractional_scale());
+
         let output_pos = self.global_space.output_geometry(output).unwrap().loc;
 
         // Check whether we need to draw the tablet cursor or the regular cursor.
@@ -4227,25 +4241,30 @@ impl Niri {
         let pointer_pos = pointer_pos - output_pos.to_f64();
 
         // Get the render cursor to draw.
-        let cursor_scale = output_scale.integer_scale();
         let render_cursor = self.cursor_manager.get_render_cursor(cursor_scale);
 
-        let output_scale = Scale::from(output.current_scale().fractional_scale());
+        let tip = view.content_to_screen(pointer_pos);
+        let anchor = pointer_pos.to_physical_precise_round(output_scale);
 
         match render_cursor {
             RenderCursor::Hidden => (),
             RenderCursor::Surface { surface, hotspot } => {
-                let pointer_pos =
-                    (pointer_pos - hotspot.to_f64()).to_physical_precise_round(output_scale);
+                let offset = hotspot.to_f64();
+                let position = (tip - offset).to_physical_precise_round(output_scale);
 
                 push_elements_from_surface_tree(
                     renderer,
                     &surface,
-                    pointer_pos,
+                    anchor,
                     output_scale,
                     1.,
                     Kind::Cursor,
-                    &mut |elem| push(elem.into()),
+                    &mut |elem| {
+                        push(
+                            ViewElement::from_element(elem, view, output_scale, Some(position))
+                                .into(),
+                        )
+                    },
                 );
             }
             RenderCursor::Named {
@@ -4255,20 +4274,24 @@ impl Niri {
             } => {
                 let (idx, frame) = cursor.frame(self.start_time.elapsed().as_millis() as u32);
                 let hotspot = XCursor::hotspot(frame).to_logical(scale);
-                let pointer_pos =
-                    (pointer_pos - hotspot.to_f64()).to_physical_precise_round(output_scale);
+                let offset = hotspot.to_f64();
+                let position = (tip - offset).to_physical_precise_round(output_scale);
 
                 let texture = self.cursor_texture_cache.get(icon, scale, &cursor, idx);
+
                 match MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
-                    pointer_pos,
+                    anchor.to_f64(),
                     &texture,
                     None,
                     None,
                     None,
                     Kind::Cursor,
                 ) {
-                    Ok(element) => push(element.into()),
+                    Ok(element) => push(
+                        ViewElement::from_element(element, view, output_scale, Some(position))
+                            .into(),
+                    ),
                     Err(err) => {
                         warn!("error importing a cursor texture: {err:?}");
                     }
@@ -4277,16 +4300,19 @@ impl Niri {
         }
 
         if let Some(dnd_icon) = self.dnd_icon.as_ref() {
-            let pointer_pos =
-                (pointer_pos + dnd_icon.offset.to_f64()).to_physical_precise_round(output_scale);
+            let offset = dnd_icon.offset.to_f64();
+            let position = (tip + offset).to_physical_precise_round(output_scale);
+
             push_elements_from_surface_tree(
                 renderer,
                 &dnd_icon.surface,
-                pointer_pos,
+                anchor,
                 output_scale,
                 1.,
                 Kind::ScanoutCandidate,
-                &mut |elem| push(elem.into()),
+                &mut |elem| {
+                    push(ViewElement::from_element(elem, view, output_scale, Some(position)).into())
+                },
             );
         }
     }
@@ -4726,14 +4752,48 @@ impl Niri {
         }
     }
 
+    pub fn output_view(&self, _output: &Output) -> OutputViewport {
+        // FIXME: Should use focal and factor from the zoom state once that is implemented.
+        OutputViewport::identity()
+    }
+
+    pub fn screen_to_content_global(
+        &self,
+        output: &Output,
+        pos: Point<f64, Logical>,
+    ) -> Point<f64, Logical> {
+        let origin = self
+            .global_space
+            .output_geometry(output)
+            .unwrap()
+            .loc
+            .to_f64();
+        self.output_view(output).screen_to_content(pos - origin) + origin
+    }
+
+    pub fn content_to_screen_global(
+        &self,
+        output: &Output,
+        pos: Point<f64, Logical>,
+    ) -> Point<f64, Logical> {
+        let origin = self
+            .global_space
+            .output_geometry(output)
+            .unwrap()
+            .loc
+            .to_f64();
+        self.output_view(output).content_to_screen(pos - origin) + origin
+    }
+
     pub fn render_to_vec<R: NiriRenderer>(
         &self,
         ctx: RenderCtx<R>,
         output: &Output,
         include_pointer: bool,
+        view: OutputViewport,
     ) -> Vec<OutputRenderElements<R>> {
         let mut elements = Vec::new();
-        self.render(ctx, output, include_pointer, &mut |elem| {
+        self.render(ctx, output, include_pointer, view, &mut |elem| {
             elements.push(elem)
         });
         elements
@@ -4744,6 +4804,7 @@ impl Niri {
         mut ctx: RenderCtx<R>,
         output: &Output,
         include_pointer: bool,
+        view: OutputViewport,
         push: &mut dyn FnMut(OutputRenderElements<R>),
     ) {
         let _span = tracy_client::span!("Niri::render");
@@ -4764,7 +4825,18 @@ impl Niri {
         let state = self.output_state.get(output).unwrap();
         ctx.xray = Some(&state.xray);
 
-        self.render_inner(ctx, output, include_pointer, push);
+        let push = &mut move |elem| {
+            let elem = view_elements(elem, output, view);
+            if self.debug_draw_opaque_regions {
+                push_opaque_regions(
+                    &elem,
+                    Scale::from(output.current_scale().fractional_scale()),
+                    push,
+                );
+            }
+            push(elem);
+        };
+        self.render_inner(ctx, output, include_pointer, view, push);
 
         self.clear_xray_elements(output);
     }
@@ -4774,6 +4846,7 @@ impl Niri {
         mut ctx: RenderCtx<R>,
         output: &Output,
         include_pointer: bool,
+        view: OutputViewport,
         push: &mut dyn FnMut(OutputRenderElements<R>),
     ) {
         let state = self.output_state.get(output).unwrap();
@@ -4790,7 +4863,7 @@ impl Niri {
 
         // The pointer goes on the top.
         if include_pointer && self.pointer_visibility.is_visible() {
-            self.render_pointer(ctx.renderer, output, &mut |elem| push(elem.into()));
+            self.render_pointer(ctx.renderer, output, view, &mut |elem| push(elem.into()));
         }
 
         // Next, the screen transition texture.
@@ -6112,11 +6185,20 @@ impl Niri {
                     };
                     let offset = screencopy.region_loc().upscale(-1);
                     let mut elements = Vec::new();
-                    self.render(ctx, output, screencopy.overlay_cursor(), &mut |elem| {
-                        let elem =
-                            RelocateRenderElement::from_element(elem, offset, Relocate::Relative);
-                        elements.push(elem);
-                    });
+                    self.render(
+                        ctx,
+                        output,
+                        screencopy.overlay_cursor(),
+                        self.output_view(output),
+                        &mut |elem| {
+                            let elem = RelocateRenderElement::from_element(
+                                elem,
+                                offset,
+                                Relocate::Relative,
+                            );
+                            elements.push(elem);
+                        },
+                    );
 
                     let (damages, states) = Self::damage_screencopy_internal(
                         output,
@@ -6187,10 +6269,16 @@ impl Niri {
         };
         let offset = screencopy.region_loc().upscale(-1);
         let mut elements = Vec::new();
-        self.render(ctx, output, screencopy.overlay_cursor(), &mut |elem| {
-            let elem = RelocateRenderElement::from_element(elem, offset, Relocate::Relative);
-            elements.push(elem);
-        });
+        self.render(
+            ctx,
+            output,
+            screencopy.overlay_cursor(),
+            self.output_view(output),
+            &mut |elem| {
+                let elem = RelocateRenderElement::from_element(elem, offset, Relocate::Relative);
+                elements.push(elem);
+            },
+        );
 
         let Some(damage_tracker) = self.screencopy_state.damage_tracker(manager) else {
             error!("screencopy queue must not be deleted as long as frames exist");
@@ -6302,9 +6390,15 @@ impl Niri {
                     xray: None,
                 };
                 let mut elements = Vec::new();
-                self.render(ctx, output, draw_cursor, &mut |elem| {
-                    elements.push(elem);
-                });
+                self.render(
+                    ctx,
+                    output,
+                    draw_cursor,
+                    self.output_view(output),
+                    &mut |elem| {
+                        elements.push(elem);
+                    },
+                );
                 elements
             });
 
@@ -6387,7 +6481,7 @@ impl Niri {
                 if let Some((_, win_pos)) = self.pointer_pos_for_window_cast(mapped) {
                     let buf_pos = win_pos + bbox.loc.to_f64().to_logical(scale);
                     let pos = buf_pos.to_physical_precise_round(scale).upscale(-1);
-                    self.render_pointer(renderer, output, &mut |elem| {
+                    self.render_pointer(renderer, output, self.output_view(output), &mut |elem| {
                         elements.push(WindowCaptureRenderElement::Pointer(
                             RelocateRenderElement::from_element(elem, pos, Relocate::Relative),
                         ));
@@ -6557,9 +6651,11 @@ impl Niri {
     ) {
         let output_scale = output.current_scale();
         let scale = Scale::from(output_scale.fractional_scale());
+        // TODO: Check if this how I want to handle the output-view for image-copy-capture.
+        let view = self.output_view(output);
 
         let mut elements = Vec::new();
-        self.render_pointer(renderer, output, &mut |elem| elements.push(elem));
+        self.render_pointer(renderer, output, view, &mut |elem| elements.push(elem));
 
         // We need the elements at (0, 0) for damage tracking.
         let geo = encompassing_geo(scale, elements.iter());
@@ -6764,6 +6860,7 @@ impl Niri {
             let size = output.current_mode().unwrap().size;
             let transform = output.current_transform();
             let size = transform.transform_size(size);
+            let view = self.output_view(&output);
 
             let scale = Scale::from(output.current_scale().fractional_scale());
             let targets = [
@@ -6777,7 +6874,7 @@ impl Niri {
                     target,
                     xray: None,
                 };
-                let elements = self.render_to_vec(ctx, &output, false);
+                let elements = self.render_to_vec(ctx, &output, false, view);
                 let elements = elements.iter().rev();
 
                 let res = render_to_texture(
@@ -6799,7 +6896,7 @@ impl Niri {
                 // show the pointer even when it's hidden through cursor {} options. The user can
                 // then toggle it in the screenshot UI as needed.
                 if self.pointer_visibility != PointerVisibility::Disabled {
-                    self.render_pointer(renderer, &output, &mut |elem| pointer.push(elem));
+                    self.render_pointer(renderer, &output, view, &mut |elem| pointer.push(elem));
                 }
 
                 let res_pointer = if pointer.is_empty() {
@@ -6859,7 +6956,7 @@ impl Niri {
             target: RenderTarget::ScreenCapture,
             xray: None,
         };
-        let elements = self.render_to_vec(ctx, output, include_pointer);
+        let elements = self.render_to_vec(ctx, output, include_pointer, self.output_view(output));
         let elements = elements.iter().rev();
         let pixels = render_to_vec(
             renderer,
@@ -6907,7 +7004,9 @@ impl Niri {
                 // Pointer elements are at output-local physical coords.
                 // Relocate by -win_pos to make them window-relative.
                 let pos = win_pos.to_physical_precise_round(scale).upscale(-1);
-                self.render_pointer(renderer, output, &mut |elem| {
+                // The captured window draws 1:1, so anchor the cursor at identity, not through the
+                // view.
+                self.render_pointer(renderer, output, OutputViewport::identity(), &mut |elem| {
                     let elem = RelocateRenderElement::from_element(elem, pos, Relocate::Relative);
                     elements.push(elem.into());
                 });
@@ -7098,7 +7197,8 @@ impl Niri {
                 target: RenderTarget::ScreenCapture,
                 xray: None,
             };
-            let elements = self.render_to_vec(ctx, output, include_pointer);
+            let elements =
+                self.render_to_vec(ctx, output, include_pointer, self.output_view(output));
 
             let (texture, _sync) = render_to_texture(
                 renderer,
@@ -7661,7 +7761,8 @@ impl Niri {
                         target,
                         xray: None,
                     };
-                    let elements = self.render_to_vec(ctx, &output, false);
+                    let elements =
+                        self.render_to_vec(ctx, &output, false, self.output_view(&output));
                     let elements = elements.iter().rev();
 
                     let res = render_to_texture(
@@ -7897,10 +7998,46 @@ fn scale_relocate_crop<E: Element>(
     CropRenderElement::from_element(elem, output_scale, ws_geo)
 }
 
+fn view_elements<R: NiriRenderer>(
+    element: OutputRenderElements<R>,
+    output: &Output,
+    view: OutputViewport,
+) -> OutputRenderElements<R> {
+    let scale = Scale::from(output.current_scale().fractional_scale());
+    macro_rules! view_variants {
+        ($($variant:ident), *) => {
+            match element {
+                $(
+                    OutputRenderElements::$variant(elem) => {
+                        let e = ViewElement::from_element(
+                            elem,
+                            view,
+                            Scale::from(scale),
+                            None,
+                        );
+                        ViewportRenderElements::$variant(e).into()
+                    }
+                )*
+                _ => element,
+            }
+        }
+    }
+
+    view_variants!(
+        Monitor,
+        RescaledTile,
+        LayerSurface,
+        RelocatedLayerSurface,
+        RelocatedColor,
+        Wayland,
+        SolidColor
+    )
+}
+
 niri_render_elements! {
     PointerRenderElements<R> => {
-        Wayland = WaylandSurfaceRenderElement<R>,
-        NamedPointer = MemoryRenderBufferRenderElement<R>,
+        Wayland = ViewElement<WaylandSurfaceRenderElement<R>>,
+        NamedPointer = ViewElement<MemoryRenderBufferRenderElement<R>>,
     }
 }
 
@@ -7915,6 +8052,23 @@ niri_render_elements! {
     WindowScreenshotRenderElement<R> => {
         Layout = LayoutElementRenderElement<R>,
         Pointer = RelocateRenderElement<PointerRenderElements<R>>,
+    }
+}
+
+niri_render_elements! {
+    ViewportRenderElements<R> => {
+        Monitor = ViewElement<MonitorRenderElement<R>>,
+        RescaledTile = ViewElement<RescaleRenderElement<TileRenderElement<R>>>,
+        LayerSurface = ViewElement<LayerSurfaceRenderElement<R>>,
+        RelocatedLayerSurface = ViewElement<CropRenderElement<
+            RelocateRenderElement<RescaleRenderElement<LayerSurfaceRenderElement<R>>>
+        >>,
+        RelocatedColor = ViewElement<CropRenderElement<
+            RelocateRenderElement<RescaleRenderElement<SolidColorRenderElement>>
+        >>,
+        // Pointer is not included here because it's handled directly in it's render path.
+        Wayland = ViewElement<WaylandSurfaceRenderElement<R>>,
+        SolidColor = ViewElement<SolidColorRenderElement>,
     }
 }
 
@@ -7936,6 +8090,7 @@ niri_render_elements! {
         WindowMruUi = WindowMruUiRenderElement<R>,
         ExitConfirmDialog = ExitConfirmDialogRenderElement,
         Texture = PrimaryGpuTextureRenderElement,
+        Viewport = ViewportRenderElements<R>,
         // Used for the CPU-rendered panels.
         RelocatedMemoryBuffer = RelocateRenderElement<MemoryRenderBufferRenderElement<R>>,
     }
