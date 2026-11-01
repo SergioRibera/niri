@@ -50,13 +50,18 @@ use self::pick_color_grab::PickColorGrab;
 use self::pick_window_grab::PickWindowGrab;
 use self::resize_grab::ResizeGrab;
 use self::spatial_movement_grab::SpatialMovementGrab;
+use self::zoom_gesture::{
+    touchscreen_activation, TouchpadRoute, TouchscreenActivation, TouchscreenEnd,
+    TouchscreenGestureUpdate, ZoomGestureSource,
+};
 #[cfg(feature = "dbus")]
 use crate::dbus::freedesktop_a11y::KbMonBlock;
 #[cfg(feature = "dbus")]
 use crate::dbus::gnome_shell::GlobalShortcutsPortalBinds;
 use crate::layout::scrolling::ScrollDirection;
+use crate::layout::zoom::ZoomAction;
 use crate::layout::{ActivateWindow, LayoutElement as _};
-use crate::niri::{CastTarget, Niri, PointerVisibility, State};
+use crate::niri::{CastTarget, Niri, PointerVisibility, State, ZoomPendingPointerMove};
 use crate::ui::mru::{WindowMru, WindowMruUi};
 use crate::ui::screenshot_ui::ScreenshotUi;
 use crate::utils::spawning::{spawn, spawn_sh};
@@ -78,10 +83,20 @@ pub mod scroll_tracker;
 pub mod spatial_movement_grab;
 pub mod swipe_tracker;
 pub mod touch_overview_grab;
+pub mod zoom_gesture;
 
 use backend_ext::{NiriInputBackend as InputBackend, NiriInputDevice as _};
 
 pub const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(400);
+
+/// Number of fingers that start a touchpad pinch-to-zoom gesture.
+const ZOOM_PINCH_FINGERS: u32 = 3;
+
+/// Number of fingers that start a touchscreen pinch-to-zoom gesture.
+const ZOOM_TOUCH_PINCH_FINGERS: usize = 3;
+
+/// Logical-pixel threshold before compositor-owned gestures activate.
+const GESTURE_ACTIVATION_THRESHOLD: f64 = 16.;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TabletData {
@@ -182,7 +197,56 @@ impl State {
     {
         let _span = tracy_client::span!("process_input_event");
 
-        // Make sure some logic like workspace clean-up has a chance to run before doing actions.
+        let is_pointer_motion = matches!(
+            &event,
+            InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. }
+        );
+        let before = is_pointer_motion
+            .then(|| {
+                self.niri
+                    .seat
+                    .get_pointer()
+                    .map(|pointer| pointer.current_location())
+            })
+            .flatten();
+        let mut track_zoom = true;
+
+        if is_pointer_motion {
+            self.niri.sync_zoom_cursor();
+            match self.niri.prepare_zoom_pointer_input(before) {
+                crate::niri::ZoomPointerPreparation::Blocked => track_zoom = false,
+                crate::niri::ZoomPointerPreparation::Track => track_zoom = true,
+                crate::niri::ZoomPointerPreparation::Handoff(handoff) => {
+                    let current = self
+                        .niri
+                        .seat
+                        .get_pointer()
+                        .map(|pointer| pointer.current_location());
+                    if current != Some(handoff.target) {
+                        match self.niri.pointer_visibility {
+                            PointerVisibility::Disabled => self
+                                .niri
+                                .seat
+                                .get_pointer()
+                                .unwrap()
+                                .set_location(handoff.target),
+                            _ => self.move_cursor(handoff.target),
+                        }
+                    }
+                    let Some(actual) = self
+                        .niri
+                        .seat
+                        .get_pointer()
+                        .map(|pointer| pointer.current_location())
+                    else {
+                        return;
+                    };
+                    track_zoom = self.niri.finish_zoom_pointer_handoff(handoff, actual);
+                    self.niri.sync_zoom_cursor();
+                }
+            }
+        }
+
         self.niri.advance_animations();
 
         if self.niri.monitors_active {
@@ -217,8 +281,10 @@ impl State {
             DeviceAdded { device } => self.on_device_added(device),
             DeviceRemoved { device } => self.on_device_removed(device),
             Keyboard { event } => self.on_keyboard::<I>(event, &mut consumed_by_a11y),
-            PointerMotion { event } => self.on_pointer_motion::<I>(event),
-            PointerMotionAbsolute { event } => self.on_pointer_motion_absolute::<I>(event),
+            PointerMotion { event } => self.on_pointer_motion::<I>(event, track_zoom),
+            PointerMotionAbsolute { event } => {
+                self.on_pointer_motion_absolute::<I>(event, track_zoom)
+            }
             PointerButton { event } => self.on_pointer_button::<I>(event),
             PointerAxis { event } => self.on_pointer_axis::<I>(event),
             TabletToolAxis { event } => self.on_tablet_tool_axis::<I>(event),
@@ -332,8 +398,13 @@ impl State {
                 tablet_seat.clear_tools();
             }
         }
-        if device.has_capability(DeviceCapability::Touch) && self.niri.touch.is_empty() {
-            self.niri.seat.remove_touch();
+        if device.has_capability(DeviceCapability::Touch) {
+            // Clear stale pinch state from a disconnected device.
+            self.cancel_touchscreen_gesture();
+
+            if self.niri.touch.is_empty() {
+                self.niri.seat.remove_touch();
+            }
         }
     }
 
@@ -942,6 +1013,7 @@ impl State {
 
         if let Some(touch) = self.niri.seat.get_touch() {
             touch.cancel(self);
+            self.cancel_touchscreen_gesture();
         }
 
         match action {
@@ -2827,11 +2899,22 @@ impl State {
                             center_f64(geo.to_f64())
                         }
                     };
-                    self.niri.zoom_track_cursor(&output, cursor);
+                    // A keybind seed is coordinate bookkeeping, not physical pointer movement.
+                    if !self.niri.zoom_cursor_tracking_is_suppressed()
+                        && self.niri.output_under_cursor().as_ref() == Some(&output)
+                    {
+                        let geo = self.niri.global_space.output_geometry(&output).unwrap();
+                        self.niri
+                            .output_state
+                            .get_mut(&output)
+                            .unwrap()
+                            .zoom
+                            .record_cursor(cursor - geo.loc.to_f64());
+                    }
 
-                    let zoom_state = &mut self.niri.output_state.get_mut(&output).unwrap().zoom;
+                    let output_state = self.niri.output_state.get_mut(&output).unwrap();
                     let target_level = {
-                        let current_level = zoom_state.view().factor;
+                        let current_level = output_state.zoom.view().factor;
                         let target = match level {
                             ZoomLevelChange::Set(level) => level,
                             ZoomLevelChange::Adjust(delta) => (current_level.ln() + delta).exp(),
@@ -2844,15 +2927,20 @@ impl State {
 
                     let anim_config = self.niri.config.borrow().animations.zoom_level_change;
 
-                    zoom_state.set_level(target_level, anim_config);
+                    output_state.update_zoom(ZoomAction::SetLevel(target_level, anim_config));
                     self.niri.queue_redraw(&output);
                 }
             }
             Action::ToggleZoomLock(output) => {
                 let output = self.resolve_output(&output);
                 if let Some(output) = output {
-                    let zoom_state = &mut self.niri.output_state.get_mut(&output).unwrap().zoom;
-                    zoom_state.toggle_lock();
+                    let output_state = self.niri.output_state.get_mut(&output).unwrap();
+                    let config = self.niri.config.borrow();
+                    output_state.update_zoom(ZoomAction::ToggleLock(
+                        config.animations.zoom_level_change,
+                        config.animations.zoom_focal_pan,
+                    ));
+                    drop(config);
                     self.niri.queue_redraw(&output);
                 }
             }
@@ -2922,7 +3010,11 @@ impl State {
         self.niri.queue_redraw_all();
     }
 
-    fn on_pointer_motion<I: InputBackend>(&mut self, event: I::PointerMotionEvent) {
+    fn on_pointer_motion<I: InputBackend>(
+        &mut self,
+        event: I::PointerMotionEvent,
+        track_zoom: bool,
+    ) {
         let was_inside_hot_corner = self.niri.pointer_inside_hot_corner;
         // Any of the early returns here mean that the pointer is not inside the hot corner.
         self.niri.pointer_inside_hot_corner = false;
@@ -3007,6 +3099,8 @@ impl State {
 
                 pointer.frame(self);
 
+                self.niri.record_zoom_pointer_input();
+
                 // I guess a redraw to hide the tablet cursor could be nice? Doesn't matter too
                 // much here I think.
                 return;
@@ -3032,12 +3126,15 @@ impl State {
         if let Some((output, horizontal)) = spatial_grab.flatten() {
             if let Some(geo) = self.niri.global_space.output_geometry(&output) {
                 let geo = geo.to_f64();
-                let geo_extent = geo.loc + geo.size;
                 if horizontal {
                     new_pos.x = (new_pos.x - geo.loc.x).rem_euclid(geo.size.w) + geo.loc.x;
-                    new_pos.y = new_pos.y.clamp(geo.loc.y, geo_extent.y - 1.);
+                    new_pos.y = new_pos
+                        .y
+                        .clamp(geo.loc.y, (geo.loc.y + geo.size.h).next_down());
                 } else {
-                    new_pos.x = new_pos.x.clamp(geo.loc.x, geo_extent.x - 1.);
+                    new_pos.x = new_pos
+                        .x
+                        .clamp(geo.loc.x, (geo.loc.x + geo.size.w).next_down());
                     new_pos.y = (new_pos.y - geo.loc.y).rem_euclid(geo.size.h) + geo.loc.y;
                 }
             }
@@ -3052,15 +3149,11 @@ impl State {
         {
             // We ended up outside the outputs and need to clip the movement.
             if let Some(output) = self.niri.global_space.output_under(pos).next() {
-                // The pointer was previously on some output. Clip the movement against its
-                // boundaries.
-                let geom = self.niri.global_space.output_geometry(output).unwrap();
-                new_pos.x = new_pos
-                    .x
-                    .clamp(geom.loc.x as f64, (geom.loc.x + geom.size.w - 1) as f64);
-                new_pos.y = new_pos
-                    .y
-                    .clamp(geom.loc.y as f64, (geom.loc.y + geom.size.h - 1) as f64);
+                let output = output.clone();
+                new_pos = self
+                    .niri
+                    .constrain_pos_to_output(&output, new_pos)
+                    .unwrap_or(new_pos);
             } else {
                 // The pointer was not on any output in the first place. Find one for it.
                 // Let's do the simple thing and just put it on the first output.
@@ -3068,6 +3161,18 @@ impl State {
                 let geom = self.niri.global_space.output_geometry(output).unwrap();
                 new_pos = center(geom).to_f64();
             }
+        }
+
+        // Constrain the candidate to the owning output's zoom view BEFORE the pointer
+        // constraint/hit-test checks: with locked zoom or a suppressed tracker the visible
+        // viewport is the ceiling, and for unlocked OnEdge tracking the clamp is bypassed so
+        // the detached anchor can follow the cursor past that edge (the output bound above
+        // still applies). This is the single view the accepted candidate is computed against.
+        if let Some((output, _)) = self.niri.output_under(new_pos) {
+            let output = output.clone();
+            new_pos = self
+                .niri
+                .constrain_pos_to_viewport(&output, new_pos, track_zoom);
         }
 
         self.update_screenshot_ui(new_pos, None);
@@ -3106,24 +3211,27 @@ impl State {
 
                 pointer.frame(self);
 
+                self.niri.record_zoom_pointer_input();
                 return;
             }
         }
 
+        // Track the accepted position after boundary clipping and pointer constraints. The
+        // candidate was constrained once above against the pre-input view, not re-clamped after
+        // tracking commits a new focal.
+        if let Some((output, _)) = self.niri.output_under(new_pos) {
+            let output = output.clone();
+            if track_zoom {
+                self.niri.zoom_track_cursor(&output, new_pos);
+            }
+        }
+
+        // Tracking can commit the focal. Hit test the final stored point in that final view.
+        let under = self.niri.contents_under(new_pos);
         if !pointer.is_grabbed() {
             self.niri.handle_focus_follows_mouse(pos, &under);
         }
-
         self.niri.pointer_contents.clone_from(&under);
-
-        // Track the final stored position, after boundary clipping, pointer constraints and
-        // the view-offset wrap above. The confined early-return branch stores nothing, so it
-        // tracks nothing.
-        if let Some((output, _)) = self.niri.output_under(new_pos) {
-            let output = output.clone();
-            new_pos = self.niri.constrain_pos_to_viewport(&output, new_pos);
-            self.niri.zoom_track_cursor(&output, new_pos);
-        }
 
         pointer.motion(
             self,
@@ -3147,6 +3255,9 @@ impl State {
 
         pointer.frame(self);
 
+        if !track_zoom {
+            self.niri.record_zoom_pointer_input();
+        }
         // contents_under() will return no surface when the hot corner should trigger, so
         // pointer.motion() will set the current focus to None.
         if under.hot_corner && pointer.current_focus().is_none() {
@@ -3186,22 +3297,38 @@ impl State {
     fn on_pointer_motion_absolute<I: InputBackend>(
         &mut self,
         event: I::PointerMotionAbsoluteEvent,
+        track_zoom: bool,
     ) {
         let was_inside_hot_corner = self.niri.pointer_inside_hot_corner;
         // Any of the early returns here mean that the pointer is not inside the hot corner.
         self.niri.pointer_inside_hot_corner = false;
 
-        let Some(mut pos) = self.compute_absolute_location(&event, None).or_else(|| {
-            self.global_bounding_rectangle().map(|output_geo| {
-                let screen = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
-                // Same entry conversion as compute_absolute_location above.
-                if let Some((output, _)) = self.niri.output_under(screen) {
-                    self.niri.screen_to_content_global(output, screen)
-                } else {
-                    screen
-                }
+        let mut known_output: Option<Output> = None;
+        let Some(mut pos) = self
+            .compute_absolute_screen_location(&event, None)
+            .map(|(output, screen)| {
+                // Same entry conversion as `compute_absolute_location` above; remember the
+                // output whose origin this conversion used.
+                let pos = self.niri.screen_to_content_global(&output, screen);
+                known_output = Some(output);
+                pos
             })
-        }) else {
+            .or_else(|| {
+                self.global_bounding_rectangle().map(|output_geo| {
+                    let screen =
+                        event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+                    // Same entry conversion as compute_absolute_location above.
+                    if let Some((output, _)) = self.niri.output_under(screen) {
+                        let output = output.clone();
+                        let pos = self.niri.screen_to_content_global(&output, screen);
+                        known_output = Some(output);
+                        pos
+                    } else {
+                        screen
+                    }
+                })
+            })
+        else {
             return;
         };
 
@@ -3209,6 +3336,29 @@ impl State {
 
         let pointer = self.niri.seat.get_pointer().unwrap();
 
+        // An absolute device can report its maximal coordinate. That maps to the exclusive far
+        // corner of the output (or of the union), where `output_under` resolves nothing, so
+        // legalize the candidate against the output whose origin the entry conversion used; as
+        // a fallback, against the first output. Its half-open content bounds keep the candidate
+        // strictly inside before viewport-constraining, hit-testing and tracking.
+        if self.niri.global_space.output_under(pos).next().is_none() {
+            let output = known_output.or_else(|| self.niri.global_space.outputs().next().cloned());
+            if let Some(output) = output {
+                pos = self
+                    .niri
+                    .constrain_pos_to_output(&output, pos)
+                    .unwrap_or(pos);
+            }
+        }
+        if let Some((output, _)) = self.niri.output_under(pos) {
+            let output = output.clone();
+            pos = self
+                .niri
+                .constrain_pos_to_viewport(&output, pos, track_zoom);
+            if track_zoom {
+                self.niri.zoom_track_cursor(&output, pos);
+            }
+        }
         self.update_screenshot_ui(pos, None);
 
         self.mru_pointer_motion(pos);
@@ -3222,13 +3372,6 @@ impl State {
 
         self.niri.pointer_contents.clone_from(&under);
 
-        // Track the final stored content position at the storage point.
-        if let Some((output, _)) = self.niri.output_under(pos) {
-            let output = output.clone();
-            pos = self.niri.constrain_pos_to_viewport(&output, pos);
-            self.niri.zoom_track_cursor(&output, pos);
-        }
-
         pointer.motion(
             self,
             under.surface,
@@ -3241,6 +3384,9 @@ impl State {
 
         pointer.frame(self);
 
+        if !track_zoom {
+            self.niri.record_zoom_pointer_input();
+        }
         // contents_under() will return no surface when the hot corner should trigger, so
         // pointer.motion() will set the current focus to None.
         if under.hot_corner && pointer.current_focus().is_none() {
@@ -3258,7 +3404,6 @@ impl State {
 
         // We moved the pointer, show it.
         self.niri.pointer_visibility = PointerVisibility::Visible;
-
         // We moved the regular pointer, so show it now.
         self.niri.tablet_cursor_location = None;
 
@@ -4080,19 +4225,19 @@ impl State {
     ) where
         I::Device: 'static,
     {
-        let Some(mut pos) = self.compute_tablet_position(event) else {
+        let Some(pos) = self.compute_tablet_position(event) else {
             return;
         };
-
-        self.update_screenshot_ui(pos, None);
-
-        self.mru_pointer_motion(pos);
-
-        let under = self.niri.contents_under(pos);
 
         let tablet_seat = self.niri.seat.tablet_seat();
         let tool = tablet_seat.get_tool(&event.tool());
         if let Some(tool) = tool {
+            // Legalize and track the accepted tablet candidate before deriving hit-test contents.
+            let pos = self.niri.constrain_tablet_pos(pos);
+            self.update_screenshot_ui(pos, None);
+            self.mru_pointer_motion(pos);
+            let under = self.niri.contents_under(pos);
+
             if !tool.is_grabbed() && self.niri.popup_grab.is_none() {
                 let prev_location = self.niri.tablet_cursor_location.unwrap_or_else(|| {
                     // Do focus-follows-mouse when entering the tablet.
@@ -4115,13 +4260,6 @@ impl State {
                     .then(|| (event.wheel_delta(), event.wheel_delta_discrete())),
             };
 
-            // Track the final stored content position at the storage point.
-            if let Some((output, _)) = self.niri.output_under(pos) {
-                let output = output.clone();
-                pos = self.niri.constrain_pos_to_viewport(&output, pos);
-                self.niri.zoom_track_cursor(&output, pos);
-            }
-
             tool.motion(
                 self,
                 under.surface,
@@ -4140,6 +4278,7 @@ impl State {
             }
 
             self.niri.pointer_visibility = PointerVisibility::Visible;
+
             self.niri.tablet_cursor_location = Some(pos);
         }
 
@@ -4296,11 +4435,9 @@ impl State {
     where
         I::Device: 'static, // Needed for downcasting.
     {
-        let Some(mut pos) = self.compute_tablet_position(&event) else {
+        let Some(pos) = self.compute_tablet_position(&event) else {
             return;
         };
-
-        let under = self.niri.contents_under(pos);
 
         let tablet_seat = self.niri.seat.tablet_seat();
         let display_handle = self.niri.display_handle.clone();
@@ -4314,6 +4451,11 @@ impl State {
 
             match event.state() {
                 ProximityState::In => {
+                    // Legalize and track before deriving focus contents, using one accepted
+                    // candidate for the tablet enter and its cursor position.
+                    let pos = self.niri.constrain_tablet_pos(pos);
+                    let under = self.niri.contents_under(pos);
+
                     if !tool.is_grabbed() && self.niri.popup_grab.is_none() {
                         let prev_location = self.niri.tablet_cursor_location.unwrap_or_else(|| {
                             // Do focus-follows-mouse when entering the tablet.
@@ -4351,14 +4493,8 @@ impl State {
                     // batch all of them in.
                     tool.frame(self, time);
 
-                    // Track the final stored content position at the storage point.
-                    if let Some((output, _)) = self.niri.output_under(pos) {
-                        let output = output.clone();
-                        pos = self.niri.constrain_pos_to_viewport(&output, pos);
-                        self.niri.zoom_track_cursor(&output, pos);
-                    }
-
                     self.niri.pointer_visibility = PointerVisibility::Visible;
+
                     self.niri.tablet_cursor_location = Some(pos);
                 }
                 ProximityState::Out => {
@@ -4374,6 +4510,7 @@ impl State {
                     }
 
                     self.niri.pointer_visibility = PointerVisibility::Visible;
+
                     self.niri.tablet_cursor_location = None;
                 }
             }
@@ -4538,7 +4675,7 @@ impl State {
 
             // Check if the gesture moved far enough to decide. Threshold copied from GNOME Shell.
             let (cx, cy) = (*cx, *cy);
-            if cx * cx + cy * cy >= 16. * 16. {
+            if cx * cx + cy * cy >= GESTURE_ACTIVATION_THRESHOLD * GESTURE_ACTIVATION_THRESHOLD {
                 self.niri.gesture_swipe_3f_cumulative = None;
 
                 if let Some(output) = self.niri.output_under_cursor() {
@@ -4669,6 +4806,243 @@ impl State {
         );
     }
 
+    /// Admit a physical source without tying its routing lifetime to zoom motion.
+    fn begin_zoom_gesture(
+        &mut self,
+        output: &Output,
+        source: ZoomGestureSource,
+        pivot: Option<Point<f64, Logical>>,
+    ) -> bool {
+        let allowed = self.zoom_gesture_allowed();
+        let state = self.niri.output_state.get_mut(output);
+        let admitted = self.niri.zoom_input.begin_zoom_gesture(output, source, || {
+            allowed && state.is_some_and(|state| state.update_zoom(ZoomAction::BeginGesture(pivot)))
+        });
+        if admitted {
+            self.niri.queue_redraw(output);
+        }
+        admitted
+    }
+
+    fn zoom_gesture_allowed(&self) -> bool {
+        let touch_grab_blocks = self.niri.seat.get_touch().is_some_and(|touch| {
+            touch
+                .with_grab(|_, grab| {
+                    let grab = grab.as_any();
+                    let is_default = grab.is::<smithay::input::touch::TouchDownGrab<State>>();
+                    let is_overview_candidate = grab
+                        .downcast_ref::<TouchOverviewGrab>()
+                        .is_some_and(TouchOverviewGrab::is_zoom_candidate);
+                    !(is_default || is_overview_candidate)
+                })
+                .unwrap_or(false)
+        });
+        !self.niri.zoom_pointer_is_manipulated()
+            && !touch_grab_blocks
+            && !self.niri.window_mru_ui.is_open()
+    }
+
+    fn zoom_gesture_sensitivity(&self, _output: &Output) -> f64 {
+        self.niri.config.borrow().zoom.gesture_sensitivity
+    }
+
+    /// Apply the motion end emitted by a source lifecycle transition.
+    fn finish_zoom_gesture(&mut self, output: &Output, cancelled: bool, released: bool) {
+        let level_anim_config = self.niri.config.borrow().animations.zoom_level_change;
+        if let Some(state) = self.niri.output_state.get_mut(output) {
+            state.update_zoom(ZoomAction::EndGesture(cancelled, level_anim_config));
+        }
+        if released {
+            self.niri.sync_zoom_cursor();
+        }
+        if self.niri.output_exists(output) {
+            self.niri.queue_redraw(output);
+        }
+    }
+
+    fn finish_touchscreen_gesture(&mut self, end: Option<TouchscreenEnd>, cancelled: bool) {
+        if let Some(end) = end {
+            self.finish_zoom_gesture(&end.output, cancelled, end.released);
+        }
+    }
+
+    /// Stop motion but retain ownership until the contact sequence is empty.
+    fn end_touchscreen_gesture(&mut self, cancelled: bool) {
+        let end = self.niri.zoom_input.drain_touchscreen();
+        self.finish_touchscreen_gesture(end, cancelled);
+    }
+
+    fn cancel_touchscreen_gesture(&mut self) {
+        let end = self.niri.zoom_input.cancel_touchscreen();
+        self.finish_touchscreen_gesture(end, true);
+        self.niri.screenshot_ui.rollback_touch_interaction();
+    }
+
+    /// Update the active gesture; only touchscreen pan supplies a screen-space translation.
+    fn update_zoom_gesture(
+        &mut self,
+        output: &Output,
+        scale: f64,
+        sensitivity: f64,
+        pan_delta: Point<f64, Logical>,
+    ) -> bool {
+        if !self.zoom_gesture_allowed() {
+            self.end_touchscreen_gesture(true);
+            if let Some(state) = self.niri.output_state.get_mut(output) {
+                state.update_zoom(ZoomAction::Interrupt);
+            }
+            return false;
+        }
+        let changed = self.niri.output_state.get_mut(output).is_some_and(|state| {
+            state.update_zoom(ZoomAction::UpdateGesture(scale, sensitivity, pan_delta))
+        });
+        if changed {
+            self.niri.sync_zoom_cursor();
+            self.niri.queue_redraw(output);
+        }
+        changed
+    }
+
+    /// Handle an eligible touchscreen pair; physical contact changes own draining/reset.
+    fn handle_touchscreen_gesture(&mut self, frame_complete: bool) {
+        // Classify pinch/pan candidates and apply pan only after the complete touch frame.
+        // Once a pinch is active, apply each contact update immediately for smooth zooming.
+        if !frame_complete && !self.niri.zoom_input.touchscreen_pinch_active() {
+            return;
+        }
+
+        let Some([p1, p2]) = self.niri.zoom_input.touchscreen_pair() else {
+            return;
+        };
+        let dx = p1.x - p2.x;
+        let dy = p1.y - p2.y;
+        let distance = (dx * dx + dy * dy).sqrt();
+        let midpoint = Point::from(((p1.x + p2.x) / 2.0, (p1.y + p2.y) / 2.0));
+
+        let Some((output, _)) = self.niri.output_under(midpoint) else {
+            self.end_touchscreen_gesture(true);
+            return;
+        };
+        let output = output.clone();
+        let geo = self
+            .niri
+            .global_space
+            .output_geometry(&output)
+            .unwrap()
+            .to_f64();
+        if !geo.contains(p1) || !geo.contains(p2) {
+            self.end_touchscreen_gesture(true);
+            return;
+        }
+
+        if let Some(update) = self.niri.zoom_input.update_touchscreen_gesture(midpoint) {
+            match update {
+                TouchscreenGestureUpdate::Pinch {
+                    output: owner,
+                    initial_distance,
+                } if owner == output => {
+                    let scale = distance / initial_distance;
+                    let sensitivity = self.zoom_gesture_sensitivity(&output);
+                    self.update_zoom_gesture(&output, scale, sensitivity, Point::from((0., 0.)));
+                }
+                TouchscreenGestureUpdate::Pan {
+                    output: owner,
+                    pan_delta,
+                } if owner == output => {
+                    let sensitivity = self.zoom_gesture_sensitivity(&output);
+                    self.update_zoom_gesture(&output, 1., sensitivity, pan_delta);
+                }
+                _ => {
+                    // Leaving the owning output cancels, not commits.
+                    self.end_touchscreen_gesture(true);
+                }
+            }
+            return;
+        }
+
+        // Preserve admission timing: a blocked or competing source rejects this touch sequence
+        // rather than becoming eligible after conditions happen to change mid-gesture.
+        if !self.zoom_gesture_allowed() || self.niri.zoom_input.has_consumed_owner() {
+            self.end_touchscreen_gesture(true);
+            return;
+        }
+
+        // Compare the two contacts only after the full touch frame is assembled. Processing
+        // one finger's update in isolation can temporarily look like a pinch during a two-finger
+        // translation.
+        if !frame_complete {
+            return;
+        }
+
+        match self.niri.zoom_input.touchscreen_candidate() {
+            None => {
+                self.niri
+                    .zoom_input
+                    .begin_touchscreen_candidate(&output, distance, midpoint);
+            }
+            Some((candidate_output, _, _, _)) if candidate_output != output => {
+                // A pending two-finger gesture cannot migrate to another output before activation.
+                self.end_touchscreen_gesture(true);
+            }
+            Some((_, initial_distance, initial_midpoint, last_midpoint)) => {
+                match touchscreen_activation(initial_distance, distance, initial_midpoint, midpoint)
+                {
+                    TouchscreenActivation::Pinch => {
+                        let scale = distance / initial_distance.max(1.);
+                        let sensitivity = self.zoom_gesture_sensitivity(&output);
+                        // Magnify around the crossing midpoint's content point,
+                        // honored in all movement modes. Frozen at activation.
+                        let pivot =
+                            self.niri.output_state.get(&output).map(|state| {
+                                state.zoom.view().screen_to_content(midpoint - geo.loc)
+                            });
+                        if self.begin_zoom_gesture(
+                            &output,
+                            ZoomGestureSource::TouchscreenPinch {
+                                initial_distance: initial_distance.max(1.),
+                            },
+                            pivot,
+                        ) {
+                            self.niri.screenshot_ui.rollback_touch_interaction();
+                            self.update_zoom_gesture(
+                                &output,
+                                scale,
+                                sensitivity,
+                                Point::from((0., 0.)),
+                            );
+                        }
+                    }
+                    TouchscreenActivation::Pan => {
+                        let sensitivity = self.zoom_gesture_sensitivity(&output);
+                        let pivot =
+                            self.niri.output_state.get(&output).map(|state| {
+                                state.zoom.view().screen_to_content(midpoint - geo.loc)
+                            });
+                        if self.begin_zoom_gesture(
+                            &output,
+                            ZoomGestureSource::TouchscreenPan { last_midpoint },
+                            pivot,
+                        ) {
+                            self.niri.screenshot_ui.rollback_touch_interaction();
+                            if let Some(TouchscreenGestureUpdate::Pan {
+                                output: owner,
+                                pan_delta,
+                            }) = self.niri.zoom_input.update_touchscreen_gesture(midpoint)
+                            {
+                                if owner == output {
+                                    self.update_zoom_gesture(&output, 1., sensitivity, pan_delta);
+                                }
+                            }
+                        }
+                    }
+                    TouchscreenActivation::Pending => {
+                        self.niri.zoom_input.update_touchscreen_candidate(midpoint);
+                    }
+                }
+            }
+        }
+    }
+
     fn on_gesture_pinch_begin<I: InputBackend>(&mut self, event: I::GesturePinchBeginEvent) {
         self.niri.cancel_interrupted_release_binds();
 
@@ -4679,6 +5053,19 @@ impl State {
             pointer.frame(self);
         }
 
+        if !matches!(self.niri.zoom_input.touchpad_route(), TouchpadRoute::Idle) {
+            // A duplicate begin cannot change the physical sequence's routing decision.
+            return;
+        }
+        if event.fingers() == ZOOM_PINCH_FINGERS {
+            if let Some(output) = self.niri.output_under_cursor() {
+                if self.begin_zoom_gesture(&output, ZoomGestureSource::TouchpadPinch, None) {
+                    return;
+                }
+            }
+        }
+
+        self.niri.zoom_input.forward_touchpad_begin();
         pointer.gesture_pinch_begin(
             self,
             &GesturePinchBeginEvent {
@@ -4712,7 +5099,34 @@ impl State {
             .and_then(|window| window.rules().pinch_sensitivity)
             .unwrap_or(1.);
         let sensitivity = input_sensitivity * window_sensitivity;
+        let raw_scale = event.scale();
+        let delta = event.delta();
+        if !raw_scale.is_finite()
+            || raw_scale <= 0.
+            || !sensitivity.is_finite()
+            || !delta.x.is_finite()
+            || !delta.y.is_finite()
+            || !event.rotation().is_finite()
+        {
+            // Ignore malformed samples without changing the begin's routing ownership.
+            return;
+        }
 
+        match self.niri.zoom_input.touchpad_route() {
+            TouchpadRoute::Consumed { output } => {
+                let zoom_sensitivity = self.zoom_gesture_sensitivity(&output);
+                self.update_zoom_gesture(
+                    &output,
+                    raw_scale,
+                    sensitivity * zoom_sensitivity,
+                    Point::from((0., 0.)),
+                );
+                // Ownership means begin was consumed, even if the zoom was interrupted.
+                return;
+            }
+            TouchpadRoute::Idle => return,
+            TouchpadRoute::Forwarded => (),
+        }
         pointer.gesture_pinch_update(
             self,
             &GesturePinchUpdateEvent {
@@ -4732,6 +5146,14 @@ impl State {
             pointer.frame(self);
         }
 
+        match self.niri.zoom_input.end_touchpad() {
+            TouchpadRoute::Consumed { output } => {
+                self.finish_zoom_gesture(&output, event.cancelled(), true);
+                return;
+            }
+            TouchpadRoute::Idle => return,
+            TouchpadRoute::Forwarded => (),
+        }
         pointer.gesture_pinch_end(
             self,
             &GesturePinchEndEvent {
@@ -4785,6 +5207,15 @@ impl State {
         evt: &impl AbsolutePositionEvent<I>,
         fallback_output: Option<&Output>,
     ) -> Option<Point<f64, Logical>> {
+        let (output, screen) = self.compute_absolute_screen_location(evt, fallback_output)?;
+        Some(self.niri.screen_to_content_global(&output, screen))
+    }
+
+    fn compute_absolute_screen_location<I: InputBackend>(
+        &self,
+        evt: &impl AbsolutePositionEvent<I>,
+        fallback_output: Option<&Output>,
+    ) -> Option<(Output, Point<f64, Logical>)> {
         let output = evt.device().output(self);
         let output = output.filter(|output| self.niri.output_exists(output));
         let output = output.as_ref().or(fallback_output)?;
@@ -4793,9 +5224,7 @@ impl State {
         let size = transform.invert().transform_size(output_geo.size);
         let screen = transform.transform_point_in(evt.position_transformed(size), &size.to_f64())
             + output_geo.loc.to_f64();
-        // Device positions are screen; the stored cursor is content. Convert once at entry,
-        // so absolute pointer and touch all store content.
-        Some(self.niri.screen_to_content_global(output, screen))
+        Some((output.clone(), screen))
     }
 
     /// Computes the cursor position for the touch event.
@@ -4819,6 +5248,18 @@ impl State {
 
         self.niri.cancel_interrupted_release_binds();
 
+        let pinch_end = if let Some((_, screen)) =
+            self.compute_absolute_screen_location(&evt, self.niri.output_for_touch())
+        {
+            self.niri.zoom_input.touch_down(slot, screen)
+        } else {
+            None
+        };
+
+        // A consumed contact sequence stays compositor-owned until every contact lifts,
+        // including contacts that land after the zoom motion has drained.
+        let consumed = self.niri.zoom_input.touchscreen_gesture_owned();
+
         let serial = SERIAL_COUNTER.next_serial();
 
         let under = self.niri.contents_under(pos);
@@ -4828,23 +5269,27 @@ impl State {
         let mods = modifiers_from_state(mods);
         let mod_down = mods.contains(mod_key.to_modifiers());
 
-        if self.niri.screenshot_ui.is_open() {
-            // If we'll be moving the existing selection, use the selection output.
-            let output = if mod_down {
-                self.niri.screenshot_ui.selection_output()
-            } else {
-                under.output.as_ref()
-            };
+        if consumed {
+            // The zoom gesture owns this sequence; keep it out of compositor interaction.
+        } else if self.niri.screenshot_ui.is_open() {
+            if !self.niri.zoom_input.touchscreen_gesture_owned() {
+                // If we'll be moving the existing selection, use the selection output.
+                let output = if mod_down {
+                    self.niri.screenshot_ui.selection_output()
+                } else {
+                    under.output.as_ref()
+                };
 
-            if let Some(output) = output.cloned() {
-                let point = self.screenshot_ui_point(&output, pos);
+                if let Some(output) = output.cloned() {
+                    let point = self.screenshot_ui_point(&output, pos);
 
-                if self
-                    .niri
-                    .screenshot_ui
-                    .pointer_down(output, point, Some(slot), mod_down)
-                {
-                    self.niri.queue_redraw_all();
+                    if self
+                        .niri
+                        .screenshot_ui
+                        .pointer_down(output, point, Some(slot), mod_down)
+                    {
+                        self.niri.queue_redraw_all();
+                    }
                 }
             }
         } else if self.niri.window_mru_ui.output().is_some() {
@@ -4914,19 +5359,28 @@ impl State {
             self.niri.focus_layer_surface_if_on_demand(under.layer);
         };
 
-        handle.down(
-            self,
-            under.surface,
-            &DownEvent {
-                slot,
-                location: pos,
-                serial,
-                time: evt.time(),
-            },
-        );
+        if !consumed {
+            handle.down(
+                self,
+                under.surface,
+                &DownEvent {
+                    slot,
+                    location: pos,
+                    serial,
+                    time: evt.time(),
+                },
+            );
+        }
 
         // We're using touch, hide the pointer.
+        // A zoom correction queued before touch must not fire stale synthetic movement while
+        // the correction timer runs after the pointer was hidden.
+        self.niri.zoom_pending_pointer_move = None;
         self.niri.pointer_visibility = PointerVisibility::Disabled;
+
+        // Drive two-finger zoom-gesture recognition.
+        self.finish_touchscreen_gesture(pinch_end, true);
+        self.handle_touchscreen_gesture(true);
     }
 
     fn on_touch_up<I: InputBackend>(&mut self, evt: I::TouchUpEvent) {
@@ -4934,6 +5388,17 @@ impl State {
             return;
         };
         let slot = evt.slot();
+
+        // Capture ownership before the final up resets the sequence.
+        let consumed = self.niri.zoom_input.touchscreen_gesture_owned();
+
+        // Remove the touch point and update two-finger gesture ownership.
+        let end = self.niri.zoom_input.touch_up(slot);
+        self.finish_touchscreen_gesture(end, false);
+        self.handle_touchscreen_gesture(true);
+        if self.niri.zoom_input.touchscreen_contacts_empty() {
+            self.niri.screenshot_ui.finish_touch_sequence();
+        }
 
         if let Some(capture) = self.niri.screenshot_ui.pointer_up(Some(slot)) {
             if capture {
@@ -4944,26 +5409,43 @@ impl State {
         }
 
         let serial = SERIAL_COUNTER.next_serial();
-        handle.up(
-            self,
-            &UpEvent {
-                slot,
-                serial,
-                time: evt.time(),
-            },
-        )
+        if !consumed {
+            handle.up(
+                self,
+                &UpEvent {
+                    slot,
+                    serial,
+                    time: evt.time(),
+                },
+            )
+        }
     }
     fn on_touch_motion<I: InputBackend>(&mut self, evt: I::TouchMotionEvent) {
         let Some(handle) = self.niri.seat.get_touch() else {
             return;
         };
-        let Some(pos) = self.compute_touch_location(&evt) else {
+        let Some((_, screen)) =
+            self.compute_absolute_screen_location(&evt, self.niri.output_for_touch())
+        else {
             return;
         };
         let slot = evt.slot();
 
+        self.niri.zoom_input.touch_motion(slot, screen);
+        self.handle_touchscreen_gesture(false);
+        if self.niri.zoom_input.touchscreen_gesture_owned() {
+            // The zoom gesture owns this sequence; don't forward the motion to clients.
+            return;
+        }
+        // Raw client touch follows the final committed view, not a stale pre-gesture inverse.
+        let Some(pos) = self.compute_touch_location(&evt) else {
+            return;
+        };
+
         if let Some(output) = self.niri.screenshot_ui.selection_output().cloned() {
-            self.update_screenshot_ui(pos, Some(slot));
+            if !self.niri.zoom_input.touchscreen_gesture_owned() {
+                self.update_screenshot_ui(pos, Some(slot));
+            }
             self.niri.queue_redraw(&output);
         }
 
@@ -4994,14 +5476,28 @@ impl State {
         let Some(handle) = self.niri.seat.get_touch() else {
             return;
         };
-        handle.frame(self);
+        let owned_before = self.niri.zoom_input.touchscreen_gesture_owned();
+        self.handle_touchscreen_gesture(true);
+        if !owned_before && self.niri.zoom_input.touchscreen_gesture_owned() {
+            // Pinch/pan activation takes the sequence over from the client. The events
+            // forwarded earlier in this frame are invalidated by a single cancel.
+            handle.cancel(self);
+        } else if !self.niri.zoom_input.touchscreen_gesture_owned() {
+            handle.frame(self);
+        }
     }
 
     fn on_touch_cancel<I: InputBackend>(&mut self, _evt: I::TouchCancelEvent) {
+        // A consumed sequence was already cancelled for the client at activation.
+        let consumed = self.niri.zoom_input.touchscreen_gesture_owned();
+        self.cancel_touchscreen_gesture();
+
         let Some(handle) = self.niri.seat.get_touch() else {
             return;
         };
-        handle.cancel(self);
+        if !consumed {
+            handle.cancel(self);
+        }
     }
 
     fn on_switch_toggle<I: InputBackend>(&mut self, evt: I::SwitchToggleEvent) {
@@ -5183,6 +5679,164 @@ impl Niri {
         }
 
         Some((output, index))
+    }
+
+    /// Apply pending or mode-driven zoom cursor changes before rendering or real pointer input.
+    pub fn sync_zoom_cursor(&mut self) {
+        let Some(position) = self
+            .seat
+            .get_pointer()
+            .map(|pointer| pointer.current_location())
+        else {
+            return;
+        };
+        let output = self
+            .output_under(position)
+            .map(|(output, _)| output.clone());
+
+        if self.pointer_visibility == PointerVisibility::Disabled
+            && !self.zoom_pointer_is_manipulated()
+        {
+            let reappearance_target = output.as_ref().and_then(|output| {
+                let geometry = self
+                    .global_space
+                    .output_geometry(output)
+                    .map(|geo| geo.to_f64())?;
+                let local = position - geometry.loc;
+                let target = self
+                    .output_state
+                    .get(output)?
+                    .zoom
+                    .pointer_reappearance_target(local)?;
+                Some((output.clone(), geometry, target))
+            });
+
+            if let Some((output, geometry, local)) = reappearance_target {
+                let Some(target) = self.constrain_pos_to_output(&output, local + geometry.loc)
+                else {
+                    return;
+                };
+                // The mode target wins while the pointer is hidden.
+                for state in self.output_state.values_mut() {
+                    state.pending_zoom_pointer = None;
+                }
+                if position != target {
+                    if let Some(pointer) = self.seat.get_pointer() {
+                        pointer.set_location(target);
+                    }
+                }
+                if !self.zoom_cursor_tracking_is_suppressed() {
+                    if let Some((owner, local)) = self.output_under(target) {
+                        if owner == &output {
+                            if let Some(state) = self.output_state.get_mut(&output) {
+                                state.zoom.record_cursor(local);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
+        let mut old_view = None;
+
+        // A changed output owner or placement is outside this small synchronization contract.
+        for (candidate, state) in &mut self.output_state {
+            let pending = state.pending_zoom_pointer.take();
+            if output.as_ref() == Some(candidate) {
+                old_view = pending;
+            }
+        }
+
+        let (Some(output), Some(old_view)) = (output, old_view) else {
+            return;
+        };
+        if self.zoom_pointer_is_manipulated() {
+            if let Some(state) = self.output_state.get_mut(&output) {
+                state.update_zoom(ZoomAction::Interrupt);
+            }
+            return;
+        }
+
+        let Some(geometry) = self
+            .global_space
+            .output_geometry(&output)
+            .map(|geo| geo.to_f64())
+        else {
+            return;
+        };
+        if geometry.size.w <= 0. || geometry.size.h <= 0. {
+            return;
+        }
+        let Some(state) = self.output_state.get(&output) else {
+            return;
+        };
+        let local_bounds: Rectangle<f64, Logical> = Rectangle::new(
+            (0., 0.).into(),
+            (geometry.size.w.next_down(), geometry.size.h.next_down()).into(),
+        );
+        let screen = old_view
+            .content_to_screen(position - geometry.loc)
+            .constrain(local_bounds);
+        let local = state.zoom.view().screen_to_content(screen);
+        let Some(target) = self.constrain_pos_to_output(&output, local + geometry.loc) else {
+            return;
+        };
+        if position != target {
+            if self.pointer_visibility == PointerVisibility::Disabled {
+                // Keep Smithay's focus and Niri's matching contents cache untouched. Zoom should
+                // not synthesize pointer leave; the next real motion updates both together.
+                if let Some(pointer) = self.seat.get_pointer() {
+                    pointer.set_location(target);
+                }
+            } else {
+                // Guarded deferred warp: applies only if this schedule is still the newest
+                // pending correction and the seat has not moved since scheduling.
+                // See ZoomPendingPointerMove for the two guarded races.
+                let generation = self
+                    .zoom_pending_pointer_move
+                    .as_ref()
+                    .map_or(0, |pending| pending.generation + 1);
+                self.zoom_pending_pointer_move = Some(ZoomPendingPointerMove {
+                    generation,
+                    target,
+                    expected_seat: self
+                        .seat
+                        .get_pointer()
+                        .map(|p| p.current_location())
+                        .unwrap_or(position),
+                });
+                self.event_loop
+                    .insert_source(
+                        Timer::from_duration(Duration::from_millis(1)),
+                        move |_, _, state| {
+                            if let Some(pending) = &state.niri.zoom_pending_pointer_move {
+                                if pending.generation == generation {
+                                    let seat =
+                                        state.niri.seat.get_pointer().map(|p| p.current_location());
+                                    let pending =
+                                        state.niri.zoom_pending_pointer_move.take().unwrap();
+                                    if seat == Some(pending.expected_seat) {
+                                        state.move_cursor(pending.target);
+                                    }
+                                }
+                            }
+                            TimeoutAction::Drop
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+
+        if !self.zoom_cursor_tracking_is_suppressed() {
+            if let Some((owner, local)) = self.output_under(target) {
+                if owner == &output {
+                    if let Some(state) = self.output_state.get_mut(&output) {
+                        state.zoom.record_cursor(local);
+                    }
+                }
+            }
+        }
     }
 }
 
