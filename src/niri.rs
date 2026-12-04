@@ -19,7 +19,7 @@ use niri_config::output::MaxBpc;
 use niri_config::window_rule::VrrRule;
 use niri_config::{
     Bind, Config, FloatOrInt, Key, Modifiers, OutputName, TrackLayout, WarpMouseToFocusMode,
-    WorkspaceReference, Xkb,
+    WorkspaceReference, Xkb, ZoomMovementMode,
 };
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::input::{InputTime, Keycode};
@@ -35,7 +35,7 @@ use smithay::backend::renderer::element::{
     RenderElementStates,
 };
 use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::backend::renderer::Color32F;
+use smithay::backend::renderer::{Color32F, Renderer};
 use smithay::desktop::utils::{
     bbox_from_surface_tree, output_update, send_dmabuf_feedback_surface_tree,
     send_frames_surface_tree, surface_presentation_feedback_flags_from_states,
@@ -146,6 +146,7 @@ use crate::handlers::{configure_lock_surface, XDG_ACTIVATION_TOKEN_TIMEOUT};
 use crate::input::pick_color_grab::PickColorGrab;
 use crate::input::scroll_swipe_gesture::ScrollSwipeGesture;
 use crate::input::scroll_tracker::ScrollTracker;
+use crate::input::zoom_gesture::ZoomInputState;
 use crate::input::{
     apply_libinput_settings, mods_with_finger_scroll_binds, mods_with_horizontal_wheel_binds,
     mods_with_mouse_binds, mods_with_tablet_stylus_binds, mods_with_vertical_wheel_binds,
@@ -156,6 +157,7 @@ use crate::layer::mapped::LayerSurfaceRenderElement;
 use crate::layer::MappedLayer;
 use crate::layout::tile::TileRenderElement;
 use crate::layout::workspace::{Workspace, WorkspaceId};
+use crate::layout::zoom::{OutputZoomState, ZoomAction};
 use crate::layout::{
     HitType, Layout, LayoutElement as _, LayoutElementRenderElement, MonitorRenderElement,
 };
@@ -173,6 +175,7 @@ use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::surface::push_elements_from_surface_tree;
 use crate::render_helpers::texture::TextureBuffer;
+use crate::render_helpers::view::{view_filter, ViewElement};
 use crate::render_helpers::xray::{Xray, XrayPos};
 use crate::render_helpers::{
     encompassing_geo, render_to_encompassing_texture, render_to_shm, render_to_texture,
@@ -189,6 +192,7 @@ use crate::ui::screenshot_ui::{OutputScreenshot, ScreenshotUi, ScreenshotUiRende
 use crate::utils::scale::{closest_representable_scale, guess_monitor_scale};
 use crate::utils::spawning::{self, CHILD_DISPLAY, CHILD_ENV};
 use crate::utils::vblank_throttle::VBlankThrottle;
+use crate::utils::view::OutputViewport;
 use crate::utils::watcher::Watcher;
 use crate::utils::xwayland::satellite::Satellite;
 use crate::utils::{
@@ -214,6 +218,28 @@ pub struct SavedKeyboardState {
     pub layout: Option<KeyboardLayout>,
     pub caps_lock: Option<bool>,
     pub num_lock: Option<bool>,
+}
+
+pub struct ZoomPointerHandoff {
+    output: Output,
+    pub target: Point<f64, Logical>,
+    origin: Point<f64, Logical>,
+    before: Option<Point<f64, Logical>>,
+}
+
+pub enum ZoomPointerPreparation {
+    Blocked,
+    Track,
+    Handoff(ZoomPointerHandoff),
+}
+
+/// A deferred zoom reprojection, guarded against two races: being superseded by a newer
+/// pending correction, and real motion landing between the schedule and the timer firing.
+#[derive(Debug, Clone, Copy)]
+pub struct ZoomPendingPointerMove {
+    pub generation: u64,
+    pub target: Point<f64, Logical>,
+    pub expected_seat: Point<f64, Logical>,
 }
 
 pub struct Niri {
@@ -434,7 +460,13 @@ pub struct Niri {
     pub pointer_inside_hot_corner: bool,
     pub pointer_constraint_position_hint: Option<Point<f64, Logical>>,
     pub tablet_cursor_location: Option<Point<f64, Logical>>,
+    /// Physical pinch routing, retained independently of output zoom-motion interruption.
+    pub zoom_input: ZoomInputState,
+    /// Deferred zoom reprojection; its timer applies it only while it is still current.
+    pub zoom_pending_pointer_move: Option<ZoomPendingPointerMove>,
+
     pub gesture_swipe_3f_cumulative: Option<(f64, f64)>,
+
     pub overview_scroll_swipe_gesture: ScrollSwipeGesture,
     pub vertical_wheel_tracker: ScrollTracker,
     pub horizontal_wheel_tracker: ScrollTracker,
@@ -560,6 +592,10 @@ pub struct OutputState {
     screen_transition: Option<ScreenTransition>,
     /// Damage tracker used for the debug damage visualization.
     pub debug_damage_tracker: OutputDamageTracker,
+    /// Zoom state used to track screen magnification.
+    pub zoom: OutputZoomState,
+    /// Old displayed view for a screen-preserving zoom change not yet applied to the seat.
+    pub pending_zoom_pointer: Option<OutputViewport>,
 }
 
 #[derive(Debug, Default)]
@@ -913,6 +949,7 @@ impl State {
 
         self.niri.refresh_window_rules();
         self.refresh_ipc_outputs();
+        self.ipc_refresh_zoom();
         self.ipc_refresh_layout();
         self.ipc_refresh_keyboard_layout_index();
         self.ipc_refresh_touchpad();
@@ -1324,7 +1361,13 @@ impl State {
 
     pub fn move_cursor_to_output(&mut self, output: &Output) {
         let geo = self.niri.global_space.output_geometry(output).unwrap();
-        self.move_cursor(center(geo).to_f64());
+        // The output geometry is screen space; the stored cursor and movement locations are
+        // content.
+        let content_center = self
+            .niri
+            .screen_to_content_global(output, center(geo).to_f64());
+        self.move_cursor(content_center);
+        self.niri.zoom_track_cursor(output, content_center);
     }
 
     pub fn refresh_popup_grab(&mut self) {
@@ -1806,6 +1849,9 @@ impl State {
                 .set_host_cursor_visible(config.debug.nested_show_host_cursor);
         }
 
+        if config.zoom != old_config.zoom {
+            output_config_changed = true;
+        }
         // We need &mut self to reload the xkb config, so just store it here.
         if config.input.keyboard.xkb != old_config.input.keyboard.xkb {
             reload_xkb = true;
@@ -2102,6 +2148,19 @@ impl State {
                 }
                 break;
             }
+
+            let zoom = full_config.zoom;
+
+            if let Some(state) = self.niri.output_state.get_mut(output) {
+                let changed = state.update_zoom(ZoomAction::Configure(
+                    zoom,
+                    full_config.animations.zoom_level_change,
+                    full_config.animations.zoom_focal_pan,
+                ));
+                if changed {
+                    recolored_outputs.push(output.clone());
+                }
+            }
         }
 
         for output in resized_outputs {
@@ -2282,6 +2341,7 @@ impl State {
             return;
         };
 
+        self.niri.sync_zoom_cursor();
         self.niri.update_render_elements(None);
 
         let Some(screenshots) = self
@@ -2346,7 +2406,11 @@ impl State {
         let path = path.take();
 
         self.backend.with_primary_renderer(|renderer| {
-            match self.niri.screenshot_ui.capture(renderer) {
+            let view = self
+                .niri
+                .output_view(self.niri.screenshot_ui.selection_output().unwrap());
+
+            match self.niri.screenshot_ui.capture(renderer, view) {
                 Ok((size, pixels)) => {
                     if let Err(err) = self.niri.save_screenshot(size, pixels, write_to_disk, path) {
                         warn!("error saving screenshot: {err:?}");
@@ -3023,6 +3087,8 @@ impl Niri {
             pointer_constraint_position_hint: None,
             tablet_cursor_location: None,
             gesture_swipe_3f_cumulative: None,
+            zoom_input: ZoomInputState::default(),
+            zoom_pending_pointer_move: None,
             overview_scroll_swipe_gesture: ScrollSwipeGesture::new(),
             vertical_wheel_tracker: ScrollTracker::new(120),
             horizontal_wheel_tracker: ScrollTracker::new(120),
@@ -3131,6 +3197,11 @@ impl Niri {
     /// Repositions all outputs, optionally adding a new output.
     pub fn reposition_outputs(&mut self, new_output: Option<&Output>) {
         let _span = tracy_client::span!("Niri::reposition_outputs");
+
+        // A pending screen point is output-local; output placement changes may jump.
+        for state in self.output_state.values_mut() {
+            state.pending_zoom_pointer = None;
+        }
 
         #[derive(Debug)]
         struct Data {
@@ -3292,6 +3363,9 @@ impl Niri {
                 layout.background_color = c.and_then(|c| c.background_color);
             }
         }
+
+        let zoom_config = config.zoom;
+
         drop(config);
 
         // Set scale and transform before adding to the layout since that will read the output size.
@@ -3328,6 +3402,8 @@ impl Niri {
             lock_color_buffer: SolidColorBuffer::new(size, CLEAR_COLOR_LOCKED),
             screen_transition: None,
             debug_damage_tracker: OutputDamageTracker::from_output(&output),
+            zoom: OutputZoomState::new(&output, self.clock.clone(), zoom_config),
+            pending_zoom_pointer: None,
         };
         let rv = self.output_state.insert(output.clone(), state);
         assert!(rv.is_none(), "output was already tracked");
@@ -3449,6 +3525,7 @@ impl Niri {
             state.backdrop_buffer.resize(output_size);
 
             state.lock_color_buffer.resize(output_size);
+            state.update_zoom(ZoomAction::Resize(output_size));
             if let Some(lock_surface) = &state.lock_surface {
                 configure_lock_surface(lock_surface, output);
 
@@ -3500,6 +3577,229 @@ impl Niri {
         self.queue_redraw_all();
     }
 
+    /// Track the zoom cursor for `output`.
+    pub fn zoom_track_cursor(&mut self, output: &Output, pos: Point<f64, Logical>) {
+        if self.zoom_cursor_tracking_is_suppressed() {
+            return;
+        }
+        let output_geo = self.global_space.output_geometry(output).unwrap().to_f64();
+        let pos = pos - output_geo.loc;
+        if let Some(state) = self.output_state.get_mut(output) {
+            state.update_zoom(ZoomAction::PointerMove(pos));
+        }
+    }
+
+    /// Plan the mode handoff after State has synchronously applied any pending reprojection.
+    pub fn prepare_zoom_pointer_input(
+        &mut self,
+        before: Option<Point<f64, Logical>>,
+    ) -> ZoomPointerPreparation {
+        if self.zoom_cursor_tracking_is_suppressed() {
+            return ZoomPointerPreparation::Blocked;
+        }
+        if self.zoom_pointer_is_manipulated() {
+            // A grab prevents synthetic handoff, but accepted physical motion still tracks zoom.
+            return ZoomPointerPreparation::Track;
+        }
+
+        let actual_pointer = self.seat.get_pointer().unwrap().current_location();
+        let Some((output, pos_within_output)) = self.output_under(actual_pointer) else {
+            return ZoomPointerPreparation::Track;
+        };
+        let output = output.clone();
+        let Some(state) = self.output_state.get(&output) else {
+            return ZoomPointerPreparation::Track;
+        };
+        let Some(target) = state.zoom.pointer_handoff_target(pos_within_output) else {
+            return ZoomPointerPreparation::Track;
+        };
+        let output_geo = self.global_space.output_geometry(&output).unwrap();
+        let geometry = output_geo.to_f64();
+        if geometry.size.w <= 0. || geometry.size.h <= 0. {
+            return ZoomPointerPreparation::Blocked;
+        }
+        let Some(target) = self.constrain_pos_to_output(&output, target + geometry.loc) else {
+            return ZoomPointerPreparation::Blocked;
+        };
+
+        ZoomPointerPreparation::Handoff(ZoomPointerHandoff {
+            output,
+            target,
+            origin: geometry.loc,
+            before,
+        })
+    }
+
+    pub fn finish_zoom_pointer_handoff(
+        &mut self,
+        handoff: ZoomPointerHandoff,
+        actual: Point<f64, Logical>,
+    ) -> bool {
+        if actual != handoff.target
+            || self.output_under(actual).map(|(owner, _)| owner) != Some(&handoff.output)
+        {
+            // A rejected dispatch is not a handoff. Retry from actual geometry on later input.
+            return false;
+        }
+        let config = self.config.borrow().animations.zoom_level_change;
+        self.output_state
+            .get_mut(&handoff.output)
+            .unwrap()
+            .update_zoom(ZoomAction::PointerHandoff(actual - handoff.origin, config));
+        // Establish the synthetic hot-corner baseline without activating the overview UI.
+        if handoff.before != Some(actual) {
+            self.pointer_inside_hot_corner =
+                self.is_inside_hot_corner(&handoff.output, actual - handoff.origin);
+        }
+        !self.zoom_pointer_input_is_blocked()
+    }
+
+    /// A gated/rejected physical dispatch may be changed by a grab. Record only the actual seat.
+    pub fn record_zoom_pointer_input(&mut self) {
+        if self.zoom_cursor_tracking_is_suppressed() {
+            return;
+        }
+        let Some(actual) = self.seat.get_pointer().map(|p| p.current_location()) else {
+            return;
+        };
+        if let Some((output, local)) = self.output_under(actual) {
+            let output = output.clone();
+            if let Some(state) = self.output_state.get_mut(&output) {
+                state.zoom.record_cursor(local);
+            }
+        }
+    }
+
+    /// No synthetic zoom motion may run through a drag or active locked/confined pointer.
+    pub fn zoom_pointer_is_manipulated(&self) -> bool {
+        let pick_color_grab = self.seat.get_pointer().is_some_and(|pointer| {
+            pointer
+                .with_grab(|_, grab| grab.as_any().is::<PickColorGrab>())
+                .unwrap_or(false)
+        });
+        let Some(pointer) = self.seat.get_pointer() else {
+            return false;
+        };
+        if pointer.is_grabbed() && !pick_color_grab {
+            return true;
+        }
+        let mut active = false;
+        if let Some(surface) = pointer.current_focus() {
+            with_pointer_constraint(&surface, &pointer, |constraint| {
+                active = constraint.is_some_and(|constraint| constraint.is_active());
+            });
+        }
+        // Pick-color only consumes clicks; it must not interrupt a deliberate zoom gesture.
+        active && !pick_color_grab
+    }
+
+    pub fn zoom_cursor_tracking_is_suppressed(&self) -> bool {
+        self.is_locked()
+            || self.window_mru_ui.is_open()
+            || self.seat.get_touch().is_some_and(|touch| {
+                touch
+                    .with_grab(|_, grab| {
+                        !grab
+                            .as_any()
+                            .is::<smithay::input::touch::TouchDownGrab<State>>()
+                    })
+                    .unwrap_or(false)
+            })
+    }
+
+    fn zoom_pointer_input_is_blocked(&self) -> bool {
+        self.zoom_pointer_is_manipulated() || self.zoom_cursor_tracking_is_suppressed()
+    }
+
+    /// Clamp a global seat candidate into the half-open content bounds of `output`.
+    pub fn constrain_pos_to_output(
+        &self,
+        output: &Output,
+        pos: Point<f64, Logical>,
+    ) -> Option<Point<f64, Logical>> {
+        let geometry = self.global_space.output_geometry(output)?.to_f64();
+        if geometry.size.w <= 0. || geometry.size.h <= 0. {
+            return None;
+        }
+        let extent = geometry.loc + geometry.size;
+        // Global clamping: adding origin only after next_down would be able to round back up
+        // to the exclusive extent for fractional/large outputs.
+        let target = Point::from((
+            pos.x.clamp(geometry.loc.x, extent.x.next_down()),
+            pos.y.clamp(geometry.loc.y, extent.y.next_down()),
+        ));
+        if !target.x.is_finite() || !target.y.is_finite() {
+            return None;
+        }
+        Some(target)
+    }
+
+    /// Constrain an accepted seat candidate against its output and current visible viewport.
+    /// Active unlocked OnEdge tracking may cross the old viewport edge so its detached anchor can
+    /// move the view, but it is still constrained to the output's half-open content bounds.
+    pub fn constrain_pos_to_viewport(
+        &self,
+        output: &Output,
+        pos: Point<f64, Logical>,
+        track_zoom: bool,
+    ) -> Point<f64, Logical> {
+        let Some(pos) = self.constrain_pos_to_output(output, pos) else {
+            return pos;
+        };
+        let Some(state) = self.output_state.get(output) else {
+            return pos;
+        };
+        if track_zoom
+            && !state.zoom.locked()
+            && state.zoom.movement_mode == ZoomMovementMode::OnEdge
+        {
+            return pos;
+        }
+        let output_geo = self.global_space.output_geometry(output).unwrap().to_f64();
+        let output_origin = output_geo.loc;
+        let view = self.output_view(output);
+        let viewport = view.visible_viewport(output_geo.size);
+        let local = (pos - output_origin).constrain(viewport);
+
+        // Keep the inverse-mapped screen far edge half-open even when converting screen.next_down
+        // back to content rounds to the exact viewport edge at high zoom.
+        let screen_max =
+            Point::from((output_geo.size.w.next_down(), output_geo.size.h.next_down()));
+        let content_max = view.screen_to_content(screen_max).constrain(viewport);
+        let local = Point::from((
+            local.x.min(content_max.x.next_down()),
+            local.y.min(content_max.y.next_down()),
+        ));
+        self.constrain_pos_to_output(output, local + output_origin)
+            .unwrap_or(pos)
+    }
+
+    /// Legalize a tablet tool candidate against its owning output and constrain it to that
+    /// output's zoom view.
+    ///
+    /// A tablet can report its maximal coordinate, landing on the exclusive output edge where
+    /// `output_under` resolves nothing; the tablet's mapped output (else the first output)
+    /// provides fallback half-open content bounds. Tracks zoom on the accepted candidate.
+    pub fn constrain_tablet_pos(&mut self, mut pos: Point<f64, Logical>) -> Point<f64, Logical> {
+        let Some(output) = self
+            .output_under(pos)
+            .map(|(output, _)| output.clone())
+            .or_else(|| self.output_for_tablet().cloned())
+            .or_else(|| self.global_space.outputs().next().cloned())
+        else {
+            return pos;
+        };
+        if self.output_under(pos).is_none() {
+            pos = self.constrain_pos_to_output(&output, pos).unwrap_or(pos);
+        }
+        if let Some((output, _)) = self.output_under(pos) {
+            let output = output.clone();
+            pos = self.constrain_pos_to_viewport(&output, pos, true);
+            self.zoom_track_cursor(&output, pos);
+        }
+        pos
+    }
+
     pub fn output_under(&self, pos: Point<f64, Logical>) -> Option<(&Output, Point<f64, Logical>)> {
         let output = self.global_space.output_under(pos).next()?;
         let pos_within_output = pos
@@ -3530,6 +3830,9 @@ impl Niri {
         // motion clamping.
         let geom = self.global_space.output_geometry(output).unwrap();
         let size = geom.size.to_f64();
+
+        // NOTE: We test for the hot-corners only in output-local content space. So we don't apply
+        // any transform to `pos`.
 
         let contains = move |corner: Point<f64, Logical>| {
             Rectangle::new(corner, Size::new(1., 1.)).contains(pos)
@@ -3739,6 +4042,26 @@ impl Niri {
     pub fn window_under_cursor(&self) -> Option<&Mapped> {
         let pos = self.seat.get_pointer().unwrap().current_location();
         self.window_under(pos)
+    }
+
+    /// Difference of content-space endpoints, zero across outputs.
+    ///
+    /// Inputs are already content (the content points under the drawn cursor),
+    /// so this is a pass-through difference with no viewport inverse.
+    pub fn content_delta(
+        &self,
+        prev: Point<f64, Logical>,
+        now: Point<f64, Logical>,
+    ) -> Point<f64, Logical> {
+        let (Some((prev_output, _)), Some((now_output, _))) =
+            (self.output_under(prev), self.output_under(now))
+        else {
+            return Point::from((0., 0.));
+        };
+        if prev_output != now_output {
+            return Point::from((0., 0.));
+        }
+        now - prev
     }
 
     /// Returns contents under the given point.
@@ -4221,10 +4544,14 @@ impl Niri {
         &self,
         renderer: &mut R,
         output: &Output,
+        view: OutputViewport,
         push: &mut dyn FnMut(PointerRenderElements<R>),
     ) {
         let _span = tracy_client::span!("Niri::render_pointer");
-        let output_scale = output.current_scale();
+
+        let cursor_scale = output.current_scale().integer_scale();
+        let output_scale = Scale::from(output.current_scale().fractional_scale());
+
         let output_pos = self.global_space.output_geometry(output).unwrap().loc;
 
         // Check whether we need to draw the tablet cursor or the regular cursor.
@@ -4234,25 +4561,37 @@ impl Niri {
         let pointer_pos = pointer_pos - output_pos.to_f64();
 
         // Get the render cursor to draw.
-        let cursor_scale = output_scale.integer_scale();
         let render_cursor = self.cursor_manager.get_render_cursor(cursor_scale);
 
-        let output_scale = Scale::from(output.current_scale().fractional_scale());
+        let tip = view.content_to_screen(pointer_pos);
+        let anchor = pointer_pos.to_physical_precise_round(output_scale);
+
+        // When cursor view scaling is ignored, use the identity view.
+        let view = if self.config.borrow().cursor.ignore_view_scale {
+            OutputViewport::identity()
+        } else {
+            view
+        };
 
         match render_cursor {
             RenderCursor::Hidden => (),
             RenderCursor::Surface { surface, hotspot } => {
-                let pointer_pos =
-                    (pointer_pos - hotspot.to_f64()).to_physical_precise_round(output_scale);
+                let offset = hotspot.to_f64().upscale(view.factor);
+                let position = (tip - offset).to_physical_precise_round(output_scale);
 
                 push_elements_from_surface_tree(
                     renderer,
                     &surface,
-                    pointer_pos,
+                    anchor,
                     output_scale,
                     1.,
                     Kind::Cursor,
-                    &mut |elem| push(elem.into()),
+                    &mut |elem| {
+                        push(
+                            ViewElement::from_element(elem, view, output_scale, Some(position))
+                                .into(),
+                        )
+                    },
                 );
             }
             RenderCursor::Named {
@@ -4262,20 +4601,24 @@ impl Niri {
             } => {
                 let (idx, frame) = cursor.frame(self.start_time.elapsed().as_millis() as u32);
                 let hotspot = XCursor::hotspot(frame).to_logical(scale);
-                let pointer_pos =
-                    (pointer_pos - hotspot.to_f64()).to_physical_precise_round(output_scale);
+                let offset = hotspot.to_f64().upscale(view.factor);
+                let position = (tip - offset).to_physical_precise_round(output_scale);
 
                 let texture = self.cursor_texture_cache.get(icon, scale, &cursor, idx);
+
                 match MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
-                    pointer_pos,
+                    anchor.to_f64(),
                     &texture,
                     None,
                     None,
                     None,
                     Kind::Cursor,
                 ) {
-                    Ok(element) => push(element.into()),
+                    Ok(element) => push(
+                        ViewElement::from_element(element, view, output_scale, Some(position))
+                            .into(),
+                    ),
                     Err(err) => {
                         warn!("error importing a cursor texture: {err:?}");
                     }
@@ -4284,16 +4627,19 @@ impl Niri {
         }
 
         if let Some(dnd_icon) = self.dnd_icon.as_ref() {
-            let pointer_pos =
-                (pointer_pos + dnd_icon.offset.to_f64()).to_physical_precise_round(output_scale);
+            let offset = dnd_icon.offset.to_f64().upscale(view.factor);
+            let position = (tip + offset).to_physical_precise_round(output_scale);
+
             push_elements_from_surface_tree(
                 renderer,
                 &dnd_icon.surface,
-                pointer_pos,
+                anchor,
                 output_scale,
                 1.,
                 Kind::ScanoutCandidate,
-                &mut |elem| push(elem.into()),
+                &mut |elem| {
+                    push(ViewElement::from_element(elem, view, output_scale, Some(position)).into())
+                },
             );
         }
     }
@@ -4645,13 +4991,24 @@ impl Niri {
         self.screenshot_ui.advance_animations();
         self.window_mru_ui.advance_animations();
 
-        for state in self.output_state.values_mut() {
+        let manipulated = self.zoom_pointer_is_manipulated();
+        let owner = self
+            .seat
+            .get_pointer()
+            .and_then(|pointer| self.output_under(pointer.current_location()))
+            .map(|(output, _)| output.clone());
+        for (output, state) in &mut self.output_state {
             if let Some(transition) = &mut state.screen_transition {
                 if transition.is_done() {
                     state.screen_transition = None;
                 }
             }
+            if manipulated && owner.as_ref() == Some(output) {
+                state.update_zoom(ZoomAction::Interrupt);
+            }
+            state.update_zoom(ZoomAction::Advance);
         }
+        self.sync_zoom_cursor();
     }
 
     pub fn update_render_elements(&mut self, output: Option<&Output>) {
@@ -4733,14 +5090,52 @@ impl Niri {
         }
     }
 
+    /// The output viewport through which contents mapped to the output are presented, sampled at
+    /// the moment of the call.
+    ///
+    /// Returns the last committed displayed zoom values, without sampling the clock.
+    pub fn output_view(&self, output: &Output) -> OutputViewport {
+        let zoom_state = &self.output_state[output].zoom;
+        zoom_state.view()
+    }
+
+    pub fn screen_to_content_global(
+        &self,
+        output: &Output,
+        pos: Point<f64, Logical>,
+    ) -> Point<f64, Logical> {
+        let origin = self
+            .global_space
+            .output_geometry(output)
+            .unwrap()
+            .loc
+            .to_f64();
+        self.output_view(output).screen_to_content(pos - origin) + origin
+    }
+
+    pub fn content_to_screen_global(
+        &self,
+        output: &Output,
+        pos: Point<f64, Logical>,
+    ) -> Point<f64, Logical> {
+        let origin = self
+            .global_space
+            .output_geometry(output)
+            .unwrap()
+            .loc
+            .to_f64();
+        self.output_view(output).content_to_screen(pos - origin) + origin
+    }
+
     pub fn render_to_vec<R: NiriRenderer>(
         &self,
         ctx: RenderCtx<R>,
         output: &Output,
         include_pointer: bool,
+        view: OutputViewport,
     ) -> Vec<OutputRenderElements<R>> {
         let mut elements = Vec::new();
-        self.render(ctx, output, include_pointer, &mut |elem| {
+        self.render(ctx, output, include_pointer, view, &mut |elem| {
             elements.push(elem)
         });
         elements
@@ -4751,6 +5146,7 @@ impl Niri {
         mut ctx: RenderCtx<R>,
         output: &Output,
         include_pointer: bool,
+        view: OutputViewport,
         push: &mut dyn FnMut(OutputRenderElements<R>),
     ) {
         let _span = tracy_client::span!("Niri::render");
@@ -4771,7 +5167,23 @@ impl Niri {
         let state = self.output_state.get(output).unwrap();
         ctx.xray = Some(&state.xray);
 
-        self.render_inner(ctx, output, include_pointer, push);
+        let filter = view_filter(view.factor, self.config.borrow().zoom.filter_threshold);
+
+        let _ = ctx.renderer.upscale_filter(filter);
+        let _ = ctx.renderer.downscale_filter(filter);
+
+        let push = &mut move |elem| {
+            let elem = view_elements(elem, output, view);
+            if self.debug_draw_opaque_regions {
+                push_opaque_regions(
+                    &elem,
+                    Scale::from(output.current_scale().fractional_scale()),
+                    push,
+                );
+            }
+            push(elem);
+        };
+        self.render_inner(ctx, output, include_pointer, view, push);
 
         self.clear_xray_elements(output);
     }
@@ -4781,23 +5193,15 @@ impl Niri {
         mut ctx: RenderCtx<R>,
         output: &Output,
         include_pointer: bool,
+        view: OutputViewport,
         push: &mut dyn FnMut(OutputRenderElements<R>),
     ) {
         let state = self.output_state.get(output).unwrap();
         let output_scale = Scale::from(output.current_scale().fractional_scale());
 
-        let push = if self.debug_draw_opaque_regions {
-            &mut move |elem| {
-                push_opaque_regions(&elem, output_scale, push);
-                push(elem);
-            }
-        } else {
-            push
-        };
-
         // The pointer goes on the top.
         if include_pointer && self.pointer_visibility.is_visible() {
-            self.render_pointer(ctx.renderer, output, &mut |elem| push(elem.into()));
+            self.render_pointer(ctx.renderer, output, view, &mut |elem| push(elem.into()));
         }
 
         // Next, the screen transition texture.
@@ -4910,7 +5314,7 @@ impl Niri {
         // If the screenshot UI is open, draw it.
         if self.screenshot_ui.is_open() {
             self.screenshot_ui
-                .render_output(output, ctx.target, &mut |elem| push(elem.into()));
+                .render_output(output, ctx.target, view, &mut |elem| push(elem.into()));
 
             // Add the backdrop for outputs that were connected while the screenshot UI was open.
             push(backdrop);
@@ -4933,7 +5337,7 @@ impl Niri {
 
         // Get monitor elements.
         let mon = self.layout.monitor_for_output(output).unwrap();
-        let zoom = mon.overview_zoom();
+        let overview_zoom = mon.overview_zoom();
 
         // Get layer-shell elements.
         let layer_map = layer_map_for_output(output);
@@ -5030,7 +5434,9 @@ impl Niri {
             macro_rules! process {
                 ($geo:expr) => {{
                     &mut |elem| {
-                        if let Some(elem) = scale_relocate_crop(elem, output_scale, zoom, $geo) {
+                        if let Some(elem) =
+                            scale_relocate_crop(elem, output_scale, overview_zoom, $geo)
+                        {
                             push(elem.into());
                         }
                     }
@@ -5039,7 +5445,7 @@ impl Niri {
 
             for (ws, geo) in mon.workspaces_with_render_geo() {
                 let ns = Some(ws.id().get() as usize);
-                let xray_pos = XrayPos::new(geo.loc, zoom);
+                let xray_pos = XrayPos::new(geo.loc, overview_zoom);
                 push_popups_from_layer!(Layer::Bottom, ns, xray_pos, process!(geo));
                 push_popups_from_layer!(Layer::Background, ns, xray_pos, process!(geo));
             }
@@ -5056,7 +5462,7 @@ impl Niri {
                 // namespace on the frame at once. Id + namespace is used as the cache key in the
                 // damage tracker.
                 let ns = Some(ws.id().get() as usize);
-                let xray_pos = XrayPos::new(geo.loc, zoom);
+                let xray_pos = XrayPos::new(geo.loc, overview_zoom);
                 push_normal_from_layer!(Layer::Bottom, ns, xray_pos, process!(geo));
                 push_normal_from_layer!(Layer::Background, ns, xray_pos, process!(geo));
 
@@ -5273,6 +5679,9 @@ impl Niri {
                     .filter_map(|surface| self.mapped_layer_surfaces.get(surface))
                     .any(|mapped| mapped.are_animations_ongoing());
             }
+
+            // Also check output zoom state for zoom animations
+            state.unfinished_animations_remain |= state.zoom.are_animations_ongoing();
 
             // Render.
             res = backend.render(self, output, target_presentation_time);
@@ -6117,11 +6526,20 @@ impl Niri {
                     };
                     let offset = screencopy.region_loc().upscale(-1);
                     let mut elements = Vec::new();
-                    self.render(ctx, output, screencopy.overlay_cursor(), &mut |elem| {
-                        let elem =
-                            RelocateRenderElement::from_element(elem, offset, Relocate::Relative);
-                        elements.push(elem);
-                    });
+                    self.render(
+                        ctx,
+                        output,
+                        screencopy.overlay_cursor(),
+                        self.output_view(output),
+                        &mut |elem| {
+                            let elem = RelocateRenderElement::from_element(
+                                elem,
+                                offset,
+                                Relocate::Relative,
+                            );
+                            elements.push(elem);
+                        },
+                    );
 
                     let (damages, states) = Self::damage_screencopy_internal(
                         output,
@@ -6192,10 +6610,16 @@ impl Niri {
         };
         let offset = screencopy.region_loc().upscale(-1);
         let mut elements = Vec::new();
-        self.render(ctx, output, screencopy.overlay_cursor(), &mut |elem| {
-            let elem = RelocateRenderElement::from_element(elem, offset, Relocate::Relative);
-            elements.push(elem);
-        });
+        self.render(
+            ctx,
+            output,
+            screencopy.overlay_cursor(),
+            self.output_view(output),
+            &mut |elem| {
+                let elem = RelocateRenderElement::from_element(elem, offset, Relocate::Relative);
+                elements.push(elem);
+            },
+        );
 
         let Some(damage_tracker) = self.screencopy_state.damage_tracker(manager) else {
             error!("screencopy queue must not be deleted as long as frames exist");
@@ -6307,9 +6731,15 @@ impl Niri {
                     xray: None,
                 };
                 let mut elements = Vec::new();
-                self.render(ctx, output, draw_cursor, &mut |elem| {
-                    elements.push(elem);
-                });
+                self.render(
+                    ctx,
+                    output,
+                    draw_cursor,
+                    self.output_view(output),
+                    &mut |elem| {
+                        elements.push(elem);
+                    },
+                );
                 elements
             });
 
@@ -6392,7 +6822,7 @@ impl Niri {
                 if let Some((_, win_pos)) = self.pointer_pos_for_window_cast(mapped) {
                     let buf_pos = win_pos + bbox.loc.to_f64().to_logical(scale);
                     let pos = buf_pos.to_physical_precise_round(scale).upscale(-1);
-                    self.render_pointer(renderer, output, &mut |elem| {
+                    self.render_pointer(renderer, output, self.output_view(output), &mut |elem| {
                         elements.push(WindowCaptureRenderElement::Pointer(
                             RelocateRenderElement::from_element(elem, pos, Relocate::Relative),
                         ));
@@ -6524,6 +6954,13 @@ impl Niri {
                 continue;
             }
 
+            // TODO: Check if this how I want to handle the output-view for image-copy-capture.
+            let view = self.output_view(output);
+            let filter = view_filter(view.factor, self.config.borrow().zoom.filter_threshold);
+
+            let _ = renderer.upscale_filter(filter);
+            let _ = renderer.downscale_filter(filter);
+
             let res = render_to_shm(renderer, &mut s.damage_tracker, &buffer, elements, states);
             match res {
                 Ok(()) => {
@@ -6564,7 +7001,9 @@ impl Niri {
         let scale = Scale::from(output_scale.fractional_scale());
 
         let mut elements = Vec::new();
-        self.render_pointer(renderer, output, &mut |elem| elements.push(elem));
+        self.render_pointer(renderer, output, self.output_view(output), &mut |elem| {
+            elements.push(elem)
+        });
 
         // We need the elements at (0, 0) for damage tracking.
         let geo = encompassing_geo(scale, elements.iter());
@@ -6769,6 +7208,7 @@ impl Niri {
             let size = output.current_mode().unwrap().size;
             let transform = output.current_transform();
             let size = transform.transform_size(size);
+            let view = OutputViewport::identity();
 
             let scale = Scale::from(output.current_scale().fractional_scale());
             let targets = [
@@ -6782,7 +7222,7 @@ impl Niri {
                     target,
                     xray: None,
                 };
-                let elements = self.render_to_vec(ctx, &output, false);
+                let elements = self.render_to_vec(ctx, &output, false, view);
                 let elements = elements.iter().rev();
 
                 let res = render_to_texture(
@@ -6804,7 +7244,7 @@ impl Niri {
                 // show the pointer even when it's hidden through cursor {} options. The user can
                 // then toggle it in the screenshot UI as needed.
                 if self.pointer_visibility != PointerVisibility::Disabled {
-                    self.render_pointer(renderer, &output, &mut |elem| pointer.push(elem));
+                    self.render_pointer(renderer, &output, view, &mut |elem| pointer.push(elem));
                 }
 
                 let res_pointer = if pointer.is_empty() {
@@ -6823,12 +7263,20 @@ impl Niri {
                     res.ok()
                 };
 
+                let pointer_pos = self
+                    .tablet_cursor_location
+                    .unwrap_or_else(|| self.seat.get_pointer().unwrap().current_location());
+                let output_pos = self.global_space.output_geometry(&output).unwrap().loc;
+                let pointer_tip =
+                    (pointer_pos - output_pos.to_f64()).to_physical_precise_round(scale);
+
                 res_output.map(|(texture, _)| {
                     OutputScreenshot::from_textures(
                         renderer,
                         scale,
+                        self.output_view(&output).factor,
                         texture,
-                        res_pointer.map(|(texture, _, geo)| (texture, geo)),
+                        res_pointer.map(|(texture, _, geo)| (texture, geo, pointer_tip)),
                     )
                 })
             });
@@ -6864,7 +7312,7 @@ impl Niri {
             target: RenderTarget::ScreenCapture,
             xray: None,
         };
-        let elements = self.render_to_vec(ctx, output, include_pointer);
+        let elements = self.render_to_vec(ctx, output, include_pointer, self.output_view(output));
         let elements = elements.iter().rev();
         let pixels = render_to_vec(
             renderer,
@@ -6912,7 +7360,9 @@ impl Niri {
                 // Pointer elements are at output-local physical coords.
                 // Relocate by -win_pos to make them window-relative.
                 let pos = win_pos.to_physical_precise_round(scale).upscale(-1);
-                self.render_pointer(renderer, output, &mut |elem| {
+                // The captured window draws 1:1, so anchor the cursor at identity, not through the
+                // view.
+                self.render_pointer(renderer, output, OutputViewport::identity(), &mut |elem| {
                     let elem = RelocateRenderElement::from_element(elem, pos, Relocate::Relative);
                     elements.push(elem.into());
                 });
@@ -7103,7 +7553,8 @@ impl Niri {
                 target: RenderTarget::ScreenCapture,
                 xray: None,
             };
-            let elements = self.render_to_vec(ctx, output, include_pointer);
+            let elements =
+                self.render_to_vec(ctx, output, include_pointer, self.output_view(output));
 
             let (texture, _sync) = render_to_texture(
                 renderer,
@@ -7666,7 +8117,8 @@ impl Niri {
                         target,
                         xray: None,
                     };
-                    let elements = self.render_to_vec(ctx, &output, false);
+                    let elements =
+                        self.render_to_vec(ctx, &output, false, self.output_view(&output));
                     let elements = elements.iter().rev();
 
                     let res = render_to_texture(
@@ -7902,10 +8354,46 @@ fn scale_relocate_crop<E: Element>(
     CropRenderElement::from_element(elem, output_scale, ws_geo)
 }
 
+fn view_elements<R: NiriRenderer>(
+    element: OutputRenderElements<R>,
+    output: &Output,
+    view: OutputViewport,
+) -> OutputRenderElements<R> {
+    let scale = Scale::from(output.current_scale().fractional_scale());
+    macro_rules! view_variants {
+        ($($variant:ident), *) => {
+            match element {
+                $(
+                    OutputRenderElements::$variant(elem) => {
+                        let e = ViewElement::from_element(
+                            elem,
+                            view,
+                            Scale::from(scale),
+                            None,
+                        );
+                        ViewportRenderElements::$variant(e).into()
+                    }
+                )*
+                _ => element,
+            }
+        }
+    }
+
+    view_variants!(
+        Monitor,
+        RescaledTile,
+        LayerSurface,
+        RelocatedLayerSurface,
+        RelocatedColor,
+        Wayland,
+        SolidColor
+    )
+}
+
 niri_render_elements! {
     PointerRenderElements<R> => {
-        Wayland = WaylandSurfaceRenderElement<R>,
-        NamedPointer = MemoryRenderBufferRenderElement<R>,
+        Wayland = ViewElement<WaylandSurfaceRenderElement<R>>,
+        NamedPointer = ViewElement<MemoryRenderBufferRenderElement<R>>,
     }
 }
 
@@ -7920,6 +8408,23 @@ niri_render_elements! {
     WindowScreenshotRenderElement<R> => {
         Layout = LayoutElementRenderElement<R>,
         Pointer = RelocateRenderElement<PointerRenderElements<R>>,
+    }
+}
+
+niri_render_elements! {
+    ViewportRenderElements<R> => {
+        Monitor = ViewElement<MonitorRenderElement<R>>,
+        RescaledTile = ViewElement<RescaleRenderElement<TileRenderElement<R>>>,
+        LayerSurface = ViewElement<LayerSurfaceRenderElement<R>>,
+        RelocatedLayerSurface = ViewElement<CropRenderElement<
+            RelocateRenderElement<RescaleRenderElement<LayerSurfaceRenderElement<R>>>
+        >>,
+        RelocatedColor = ViewElement<CropRenderElement<
+            RelocateRenderElement<RescaleRenderElement<SolidColorRenderElement>>
+        >>,
+        // Pointer is not included here because it's handled directly in it's render path.
+        Wayland = ViewElement<WaylandSurfaceRenderElement<R>>,
+        SolidColor = ViewElement<SolidColorRenderElement>,
     }
 }
 
@@ -7941,6 +8446,7 @@ niri_render_elements! {
         WindowMruUi = WindowMruUiRenderElement<R>,
         ExitConfirmDialog = ExitConfirmDialogRenderElement,
         Texture = PrimaryGpuTextureRenderElement,
+        Viewport = ViewportRenderElements<R>,
         // Used for the CPU-rendered panels.
         RelocatedMemoryBuffer = RelocateRenderElement<MemoryRenderBufferRenderElement<R>>,
     }
