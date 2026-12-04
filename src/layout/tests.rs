@@ -1203,8 +1203,12 @@ impl Op {
             Op::FocusWindowDownOrColumnRight => layout.focus_down_or_right(),
             Op::FocusWindowUpOrColumnLeft => layout.focus_up_or_left(),
             Op::FocusWindowUpOrColumnRight => layout.focus_up_or_right(),
-            Op::FocusWindowOrWorkspaceDown => layout.focus_window_or_workspace_down(),
-            Op::FocusWindowOrWorkspaceUp => layout.focus_window_or_workspace_up(),
+            Op::FocusWindowOrWorkspaceDown => {
+                layout.focus_window_or_workspace_down();
+            }
+            Op::FocusWindowOrWorkspaceUp => {
+                layout.focus_window_or_workspace_up();
+            }
             Op::FocusWindow(id) => layout.activate_window(&id),
             Op::FocusWindowInColumn(index) => layout.focus_window_in_column(index),
             Op::FocusWindowTop => layout.focus_window_top(),
@@ -1232,10 +1236,18 @@ impl Op {
                 layout.move_column_right_or_to_output(&output);
             }
             Op::MoveColumnToIndex { index, focus } => layout.move_column_to_index(index, focus),
-            Op::MoveWindowDown(focus) => layout.move_down(focus),
-            Op::MoveWindowUp(focus) => layout.move_up(focus),
-            Op::MoveWindowDownOrToWorkspaceDown => layout.move_down_or_to_workspace_down(),
-            Op::MoveWindowUpOrToWorkspaceUp => layout.move_up_or_to_workspace_up(),
+            Op::MoveWindowDown(focus) => {
+                layout.move_down(focus);
+            }
+            Op::MoveWindowUp(focus) => {
+                layout.move_up(focus);
+            }
+            Op::MoveWindowDownOrToWorkspaceDown => {
+                layout.move_down_or_to_workspace_down();
+            }
+            Op::MoveWindowUpOrToWorkspaceUp => {
+                layout.move_up_or_to_workspace_up();
+            }
             Op::ConsumeOrExpelWindowLeft { id } => {
                 let id = id.filter(|id| layout.has_window(id));
                 layout.consume_or_expel_window_left(id.as_ref());

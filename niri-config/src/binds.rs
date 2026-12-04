@@ -346,6 +346,12 @@ pub enum Action {
     FocusWindowBottom,
     FocusWindowDownOrTop,
     FocusWindowUpOrBottom,
+    FocusWindowOrWorkspaceOrMonitorUp(
+        #[knuffel(property(name = "skip-empty"), default = true)] bool,
+    ),
+    FocusWindowOrWorkspaceOrMonitorDown(
+        #[knuffel(property(name = "skip-empty"), default = true)] bool,
+    ),
     MoveColumnLeft(#[knuffel(property(name = "focus"), default = true)] bool),
     MoveColumnRight(#[knuffel(property(name = "focus"), default = true)] bool),
     MoveColumnToFirst(#[knuffel(property(name = "focus"), default = true)] bool),
@@ -360,6 +366,14 @@ pub enum Action {
     MoveWindowUp(#[knuffel(property(name = "focus"), default = true)] bool),
     MoveWindowDownOrToWorkspaceDown,
     MoveWindowUpOrToWorkspaceUp,
+    MoveWindowUpOrToMonitorUp,
+    MoveWindowDownOrToMonitorDown,
+    MoveWindowUpOrToWorkspaceUpOrToMonitorUp(
+        #[knuffel(property(name = "skip-empty"), default = true)] bool,
+    ),
+    MoveWindowDownOrToWorkspaceDownOrToMonitorDown(
+        #[knuffel(property(name = "skip-empty"), default = true)] bool,
+    ),
     ConsumeOrExpelWindowLeft,
     #[knuffel(skip)]
     ConsumeOrExpelWindowLeftById(u64),
@@ -699,6 +713,22 @@ impl From<niri_ipc::Action> for Action {
             niri_ipc::Action::FocusWindowBottom {} => Self::FocusWindowBottom,
             niri_ipc::Action::FocusWindowDownOrTop {} => Self::FocusWindowDownOrTop,
             niri_ipc::Action::FocusWindowUpOrBottom {} => Self::FocusWindowUpOrBottom,
+            niri_ipc::Action::FocusWindowOrWorkspaceOrMonitorUp { skip_empty } => {
+                Self::FocusWindowOrWorkspaceOrMonitorUp(skip_empty)
+            }
+            niri_ipc::Action::FocusWindowOrWorkspaceOrMonitorDown { skip_empty } => {
+                Self::FocusWindowOrWorkspaceOrMonitorDown(skip_empty)
+            }
+            niri_ipc::Action::MoveWindowUpOrToMonitorUp {} => Self::MoveWindowUpOrToMonitorUp,
+            niri_ipc::Action::MoveWindowDownOrToMonitorDown {} => {
+                Self::MoveWindowDownOrToMonitorDown
+            }
+            niri_ipc::Action::MoveWindowUpOrToWorkspaceUpOrToMonitorUp { skip_empty } => {
+                Self::MoveWindowUpOrToWorkspaceUpOrToMonitorUp(skip_empty)
+            }
+            niri_ipc::Action::MoveWindowDownOrToWorkspaceDownOrToMonitorDown { skip_empty } => {
+                Self::MoveWindowDownOrToWorkspaceDownOrToMonitorDown(skip_empty)
+            }
             niri_ipc::Action::MoveColumnLeft { focus } => Self::MoveColumnLeft(focus),
             niri_ipc::Action::MoveColumnRight { focus } => Self::MoveColumnRight(focus),
             niri_ipc::Action::MoveColumnToFirst { focus } => Self::MoveColumnToFirst(focus),

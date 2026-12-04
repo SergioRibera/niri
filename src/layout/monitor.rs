@@ -798,28 +798,36 @@ impl<W: LayoutElement> Monitor<W> {
         self.clean_up_workspaces();
     }
 
-    pub fn move_down_or_to_workspace_down(&mut self) {
+    pub fn move_down_or_to_workspace_down(&mut self) -> bool {
         if !self.active_workspace().move_down(true) {
             self.move_to_workspace_down(ActivateWindow::Smart);
+            return true;
         }
+        false
     }
 
-    pub fn move_up_or_to_workspace_up(&mut self) {
+    pub fn move_up_or_to_workspace_up(&mut self) -> bool {
         if !self.active_workspace().move_up(true) {
             self.move_to_workspace_up(ActivateWindow::Smart);
+            return true;
         }
+        false
     }
 
-    pub fn focus_window_or_workspace_down(&mut self) {
+    pub fn focus_window_or_workspace_down(&mut self) -> bool {
         if !self.active_workspace().focus_down() {
             self.switch_workspace_down();
+            return true;
         }
+        false
     }
 
-    pub fn focus_window_or_workspace_up(&mut self) {
+    pub fn focus_window_or_workspace_up(&mut self) -> bool {
         if !self.active_workspace().focus_up() {
             self.switch_workspace_up();
+            return true;
         }
+        false
     }
 
     pub fn move_to_workspace_up(&mut self, activate: ActivateWindow) {

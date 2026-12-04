@@ -1898,32 +1898,32 @@ impl<W: LayoutElement> Layout<W> {
         workspace.move_column_to_index(index, focus);
     }
 
-    pub fn move_down(&mut self, focus: bool) {
+    pub fn move_down(&mut self, focus: bool) -> bool {
         let Some(workspace) = self.active_workspace_mut() else {
-            return;
+            return false;
         };
-        workspace.move_down(focus);
+        workspace.move_down(focus)
     }
 
-    pub fn move_up(&mut self, focus: bool) {
+    pub fn move_up(&mut self, focus: bool) -> bool {
         let Some(workspace) = self.active_workspace_mut() else {
-            return;
+            return false;
         };
-        workspace.move_up(focus);
+        workspace.move_up(focus)
     }
 
-    pub fn move_down_or_to_workspace_down(&mut self) {
+    pub fn move_down_or_to_workspace_down(&mut self) -> bool {
         let Some(monitor) = self.active_monitor() else {
-            return;
+            return false;
         };
-        monitor.move_down_or_to_workspace_down();
+        monitor.move_down_or_to_workspace_down()
     }
 
-    pub fn move_up_or_to_workspace_up(&mut self) {
+    pub fn move_up_or_to_workspace_up(&mut self) -> bool {
         let Some(monitor) = self.active_monitor() else {
-            return;
+            return false;
         };
-        monitor.move_up_or_to_workspace_up();
+        monitor.move_up_or_to_workspace_up()
     }
 
     pub fn consume_or_expel_window_left(&mut self, window: Option<&W::Id>) {
@@ -2114,18 +2114,18 @@ impl<W: LayoutElement> Layout<W> {
         workspace.focus_up_or_right();
     }
 
-    pub fn focus_window_or_workspace_down(&mut self) {
+    pub fn focus_window_or_workspace_down(&mut self) -> bool {
         let Some(monitor) = self.active_monitor() else {
-            return;
+            return false;
         };
-        monitor.focus_window_or_workspace_down();
+        monitor.focus_window_or_workspace_down()
     }
 
-    pub fn focus_window_or_workspace_up(&mut self) {
+    pub fn focus_window_or_workspace_up(&mut self) -> bool {
         let Some(monitor) = self.active_monitor() else {
-            return;
+            return false;
         };
-        monitor.focus_window_or_workspace_up();
+        monitor.focus_window_or_workspace_up()
     }
 
     pub fn focus_window_top(&mut self) {
@@ -2308,6 +2308,60 @@ impl<W: LayoutElement> Layout<W> {
 
         let output = (mon_idx != *active_monitor_idx).then(|| mon.output.clone());
         Some((output, new_idx))
+    }
+
+    pub fn focus_window_or_workspace_up_or_output(&mut self, output: &Output) -> bool {
+        if self.focus_window_or_workspace_up() {
+            true
+        } else {
+            self.focus_output(output);
+            false
+        }
+    }
+
+    pub fn focus_window_or_workspace_down_or_output(&mut self, output: &Output) -> bool {
+        if self.focus_window_or_workspace_down() {
+            true
+        } else {
+            self.focus_output(output);
+            false
+        }
+    }
+
+    pub fn move_window_up_or_to_output(&mut self, output: &Output) -> bool {
+        if self.move_up(true) {
+            true
+        } else {
+            self.move_to_output(None, output, None, ActivateWindow::Smart);
+            false
+        }
+    }
+
+    pub fn move_window_down_or_to_output(&mut self, output: &Output) -> bool {
+        if self.move_down(true) {
+            true
+        } else {
+            self.move_to_output(None, output, None, ActivateWindow::Smart);
+            false
+        }
+    }
+
+    pub fn move_window_up_or_to_workspace_up_or_to_output(&mut self, output: &Output) -> bool {
+        if self.move_up_or_to_workspace_up() {
+            true
+        } else {
+            self.move_to_output(None, output, None, ActivateWindow::Smart);
+            false
+        }
+    }
+
+    pub fn move_window_down_or_to_workspace_down_or_to_output(&mut self, output: &Output) -> bool {
+        if self.move_down_or_to_workspace_down() {
+            true
+        } else {
+            self.move_to_output(None, output, None, ActivateWindow::Smart);
+            false
+        }
     }
 
     pub fn move_column_to_workspace_up(&mut self, activate: bool) {
