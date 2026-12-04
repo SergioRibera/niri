@@ -3426,6 +3426,8 @@ impl State {
         if !track_zoom {
             self.niri.record_zoom_pointer_input();
         }
+        self.niri.cursor_scale_tracker.on_motion(pos);
+
         // contents_under() will return no surface when the hot corner should trigger, so
         // pointer.motion() will set the current focus to None.
         if under.hot_corner && pointer.current_focus().is_none() {
@@ -3555,6 +3557,8 @@ impl State {
         if !track_zoom {
             self.niri.record_zoom_pointer_input();
         }
+        self.niri.cursor_scale_tracker.on_motion(pos);
+
         // contents_under() will return no surface when the hot corner should trigger, so
         // pointer.motion() will set the current focus to None.
         if under.hot_corner && pointer.current_focus().is_none() {

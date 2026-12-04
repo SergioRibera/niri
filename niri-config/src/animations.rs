@@ -26,6 +26,8 @@ pub struct Animations {
     pub recent_windows_close: RecentWindowsCloseAnim,
     pub zoom_level_change: ZoomLevelChangeAnim,
     pub zoom_focal_pan: ZoomFocalPanAnim,
+    pub cursor_expand: CursorExpandAnim,
+    pub cursor_shrink: CursorShrinkAnim,
 }
 
 impl Default for Animations {
@@ -46,6 +48,8 @@ impl Default for Animations {
             recent_windows_close: Default::default(),
             zoom_level_change: Default::default(),
             zoom_focal_pan: Default::default(),
+            cursor_expand: Default::default(),
+            cursor_shrink: Default::default(),
         }
     }
 }
@@ -84,6 +88,10 @@ pub struct AnimationsPart {
     pub zoom_level_change: Option<ZoomLevelChangeAnim>,
     #[knuffel(child)]
     pub zoom_focal_pan: Option<ZoomFocalPanAnim>,
+    #[knuffel(child)]
+    pub cursor_expand: Option<CursorExpandAnim>,
+    #[knuffel(child)]
+    pub cursor_shrink: Option<CursorShrinkAnim>,
 }
 
 impl MergeWith<AnimationsPart> for Animations {
@@ -112,6 +120,8 @@ impl MergeWith<AnimationsPart> for Animations {
             recent_windows_close,
             zoom_level_change,
             zoom_focal_pan,
+            cursor_expand,
+            cursor_shrink,
         );
     }
 }
@@ -666,6 +676,77 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorExpandAnim(pub Animation);
+
+impl Default for CursorExpandAnim {
+    fn default() -> Self {
+        Self(Animation {
+            off: false,
+            kind: Kind::Easing(EasingParams {
+                duration_ms: 200,
+                curve: Curve::EaseOutCubic,
+            }),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorShrinkAnim(pub Animation);
+
+impl Default for CursorShrinkAnim {
+    fn default() -> Self {
+        Self(Animation {
+            off: false,
+            kind: Kind::Easing(EasingParams {
+                duration_ms: 300,
+                curve: Curve::EaseOutCubic,
+            }),
+        })
+    }
+}
+
+impl<S> knuffel::Decode<S> for CursorExpandAnim
+where
+    S: knuffel::traits::ErrorSpan,
+{
+    fn decode_node(
+        node: &knuffel::ast::SpannedNode<S>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) -> Result<Self, DecodeError<S>> {
+        let default = Self::default().0;
+        Ok(Self(Animation::decode_node(node, ctx, default, |_, _| {
+            Ok(false)
+        })?))
+    }
+}
+
+impl<S> knuffel::Decode<S> for CursorShrinkAnim
+where
+    S: knuffel::traits::ErrorSpan,
+{
+    fn decode_node(
+        node: &knuffel::ast::SpannedNode<S>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) -> Result<Self, DecodeError<S>> {
+        let default = Self::default().0;
+        Ok(Self(Animation::decode_node(node, ctx, default, |_, _| {
+            Ok(false)
+        })?))
+    }
+}
+
+impl Animation {
+    pub fn new_off() -> Self {
+        Self {
+            off: true,
+            kind: Kind::Easing(EasingParams {
+                duration_ms: 0,
+                curve: Curve::Linear,
+            }),
+        }
+    }
+}
 impl Animation {
     fn decode_node<S: knuffel::traits::ErrorSpan>(
         node: &knuffel::ast::SpannedNode<S>,
